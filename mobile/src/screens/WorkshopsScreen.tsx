@@ -13,11 +13,14 @@ import {
   ActivityIndicator,
   Linking,
   RefreshControl,
-  SafeAreaView,
+  Platform,
+  StatusBar,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Location from 'expo-location';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../api/axios';
+import AppHeader from '../components/AppHeader';
 import { useToast } from '../components/ui/Toast';
 import { colors, darkColors, tints } from '../theme/tokens';
 
@@ -36,7 +39,16 @@ interface Workshop {
 
 let memoryWorkshopsCache: Workshop[] = [];
 
-export default function WorkshopsScreen({ navigation, isInline }: { navigation: any; isInline?: boolean }) {
+export default function WorkshopsScreen({
+  navigation,
+  isInline = false,
+  onOpenDrawer,
+}: {
+  navigation: any;
+  isInline?: boolean;
+  onOpenDrawer?: () => void;
+}) {
+  const insets = useSafeAreaInsets();
   const toast = useToast();
   const [workshops, setWorkshops] = useState<Workshop[]>(memoryWorkshopsCache);
   const [isLoading, setIsLoading] = useState(memoryWorkshopsCache.length === 0);
@@ -212,19 +224,15 @@ export default function WorkshopsScreen({ navigation, isInline }: { navigation: 
   );
 
   return (
-    <SafeAreaView style={styles.container}>
-      {/* ── Header ── */}
-      <View style={styles.header}>
-        {!isInline && (
-          <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backBtn} accessibilityRole="button" accessibilityLabel="Back" hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
-            <Ionicons name="arrow-back" size={20} color={darkColors.text} />
-          </TouchableOpacity>
-        )}
-        <View>
-          <Text style={styles.title} accessibilityRole="header" allowFontScaling={true} maxFontSizeMultiplier={1.5}>Nearby Workshops</Text>
-          <Text style={styles.subtitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Verified mechanics near you</Text>
-        </View>
-      </View>
+    <View style={styles.container}>
+      {/* ── Unified Top Header ── */}
+      <AppHeader
+        title="Nearby Workshops"
+        subtitle="Verified mechanics near you"
+        navigation={navigation}
+        isInline={isInline}
+        onOpenDrawer={onOpenDrawer}
+      />
 
       {isLoading && (
         <View style={styles.centerContainer}>
@@ -269,7 +277,7 @@ export default function WorkshopsScreen({ navigation, isInline }: { navigation: 
           }
         />
       )}
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -282,8 +290,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: 20,
+    paddingBottom: 16,
+    backgroundColor: darkColors.surfaceElevated,
+    borderBottomWidth: 1,
+    borderBottomColor: darkColors.border,
   },
   backBtn: {
     width: 40,

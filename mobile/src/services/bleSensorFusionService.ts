@@ -45,8 +45,13 @@ constructor() {
     }
   }
 
-  onSensorEvent(callback: (reading: SensorReading) => void): void {
-    this.callbacks.push(callback);
+  onSensorEvent(callback: (reading: SensorReading) => void): (() => void) {
+    if (!this.callbacks.includes(callback)) {
+      this.callbacks.push(callback);
+    }
+    return () => {
+      this.callbacks = this.callbacks.filter(cb => cb !== callback);
+    };
   }
 
   /**

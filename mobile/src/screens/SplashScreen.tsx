@@ -173,41 +173,124 @@ export default function SplashScreen() {
 
     return () => clearTimeout(timer);
   }, []);
-  // Auth session check (unchanged logic)
+  // Auth session check: restore cached user session immediately so app restart stays logged in
   useEffect(() => {
+    let isMounted = true;
+
     const checkSession = async () => {
       try {
+        const storedUser = await getItemAsync('userProfile');
+        const accessToken = await getItemAsync('accessToken');
         const refreshToken = await getItemAsync('refreshToken');
-        if (!refreshToken) {
-          dispatch(logoutAction());
+
+        if (!refreshToken && !accessToken) {
+          if (isMounted) dispatch(logoutAction());
           return;
         }
 
-        const response = await api.post('/auth/refresh', {}, {
-          headers: {
-            Authorization: `Bearer ${refreshToken}`,
-          },
-        });
+        // 1. Immediately restore cached session into Redux — user stays logged in across app restarts
+        if (storedUser) {
+          try {
+            const parsedUser = JSON.parse(storedUser);
+            if (isMounted) {
+              dispatch(loginSuccess({ accessToken: accessToken || '', user: parsedUser }));
+            }
+          } catch {
+            // parsing fallback
+          }
+        }
 
-        const { accessToken, refreshToken: newRefreshToken } = response.data;
-        await setItemAsync('refreshToken', newRefreshToken);
+        // 2. Validate/refresh session with server in background without blocking or force-logging out
+        let currentAccessToken = accessToken;
+        if (!currentAccessToken && refreshToken) {
+          try {
+            const refreshRes = await api.post(
+              '/auth/refresh',
+              {},
+              {
+                headers: { Authorization: `Bearer ${refreshToken}` },
+                timeout: 8000,
+              },
+            );
+            currentAccessToken = refreshRes.data.accessToken;
+            if (currentAccessToken) {
+              await setItemAsync('accessToken', currentAccessToken);
+            }
+            if (refreshRes.data.refreshToken) {
+              await setItemAsync('refreshToken', refreshRes.data.refreshToken);
+            }
+          } catch (refErr: any) {
+            // ONLY log out if the backend explicitly returned a 401 Unauthorized
+            if (refErr.response?.status === 401) {
+              await deleteItemAsync('accessToken');
+              await deleteItemAsync('refreshToken');
+              await deleteItemAsync('userProfile');
+              if (isMounted) dispatch(logoutAction());
+              return;
+            }
+            // For temporary network glitches or offline state, PRESERVE the active session
+            console.log('[Splash] Refresh deferred due to network state, preserved cached session');
+            return;
+          }
+        }
 
-        const profileResponse = await api.get('/users/me', {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-          },
-        });
-
-        dispatch(loginSuccess({ accessToken, user: profileResponse.data }));
+        // 3. Sync profile update if reachable
+        if (currentAccessToken) {
+          try {
+            const profileResponse = await api.get('/users/me', {
+              headers: { Authorization: `Bearer ${currentAccessToken}` },
+              timeout: 5000,
+            });
+            await setItemAsync('userProfile', JSON.stringify(profileResponse.data));
+            if (isMounted) {
+              dispatch(loginSuccess({ accessToken: currentAccessToken, user: profileResponse.data }));
+            }
+          } catch (profileErr: any) {
+            // If explicit 401, token might need a refresh
+            if (profileErr.response?.status === 401 && refreshToken) {
+              try {
+                const retryRefresh = await api.post(
+                  '/auth/refresh',
+                  {},
+                  {
+                    headers: { Authorization: `Bearer ${refreshToken}` },
+                    timeout: 6000,
+                  },
+                );
+                const newAccess = retryRefresh.data.accessToken;
+                await setItemAsync('accessToken', newAccess);
+                if (retryRefresh.data.refreshToken) {
+                  await setItemAsync('refreshToken', retryRefresh.data.refreshToken);
+                }
+                const retryProfile = await api.get('/users/me', {
+                  headers: { Authorization: `Bearer ${newAccess}` },
+                });
+                await setItemAsync('userProfile', JSON.stringify(retryProfile.data));
+                if (isMounted) {
+                  dispatch(loginSuccess({ accessToken: newAccess, user: retryProfile.data }));
+                }
+              } catch (retryErr: any) {
+                if (retryErr.response?.status === 401) {
+                  await deleteItemAsync('accessToken');
+                  await deleteItemAsync('refreshToken');
+                  await deleteItemAsync('userProfile');
+                  if (isMounted) dispatch(logoutAction());
+                }
+              }
+            }
+          }
+        }
       } catch (error) {
-        await deleteItemAsync('refreshToken');
-        dispatch(logoutAction());
+        // Unexpected storage errors: keep cached session
       } finally {
-        dispatch(setLoading(false));
+        if (isMounted) dispatch(setLoading(false));
       }
     };
 
     checkSession();
+    return () => {
+      isMounted = false;
+    };
   }, [dispatch]);
 
   return (

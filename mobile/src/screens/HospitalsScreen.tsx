@@ -13,11 +13,14 @@ import {
   ActivityIndicator,
   Linking,
   RefreshControl,
-  SafeAreaView,
+  Platform,
+  StatusBar,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Location from 'expo-location';
-import { Ionicons } from '@expo/vector-icons';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import api from '../api/axios';
+import AppHeader from '../components/AppHeader';
 import { colors, darkColors, tints } from '../theme/tokens';
 
 interface Hospital {
@@ -32,7 +35,16 @@ interface Hospital {
 
 let memoryHospitalsCache: Hospital[] = [];
 
-export default function HospitalsScreen({ navigation, isInline }: { navigation: any; isInline?: boolean }) {
+export default function HospitalsScreen({
+  navigation,
+  isInline = false,
+  onOpenDrawer,
+}: {
+  navigation: any;
+  isInline?: boolean;
+  onOpenDrawer?: () => void;
+}) {
+  const insets = useSafeAreaInsets();
   const [hospitals, setHospitals] = useState<Hospital[]>(memoryHospitalsCache);
   const [isLoading, setIsLoading] = useState(memoryHospitalsCache.length === 0);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -138,7 +150,7 @@ export default function HospitalsScreen({ navigation, isInline }: { navigation: 
 
       <View style={styles.cardHeader}>
         <View style={styles.iconCircle}>
-          <Ionicons name="medical-outline" size={24} color={colors.danger[500]} />
+          <MaterialCommunityIcons name="hospital-building" size={24} color={colors.danger[500]} />
         </View>
         <View style={styles.cardHeaderText}>
           <Text style={styles.hospitalName} numberOfLines={2} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
@@ -176,19 +188,15 @@ export default function HospitalsScreen({ navigation, isInline }: { navigation: 
   );
 
   return (
-    <SafeAreaView style={styles.container}>
-      {/* ── Header ── */}
-      <View style={styles.header}>
-        {!isInline && (
-          <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backBtn} accessibilityRole="button" accessibilityLabel="Back" hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
-            <Ionicons name="arrow-back" size={20} color={darkColors.text} />
-          </TouchableOpacity>
-        )}
-        <View>
-          <Text style={styles.title} accessibilityRole="header" allowFontScaling={true} maxFontSizeMultiplier={1.5}>Nearest Hospitals</Text>
-          <Text style={styles.subtitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Emergency medical care near you</Text>
-        </View>
-      </View>
+    <View style={styles.container}>
+      {/* ── Unified Top Header ── */}
+      <AppHeader
+        title="Nearest Hospitals"
+        subtitle="Emergency medical care near you"
+        navigation={navigation}
+        isInline={isInline}
+        onOpenDrawer={onOpenDrawer}
+      />
 
       {isLoading && (
         <View style={styles.centerContainer}>
@@ -233,7 +241,7 @@ export default function HospitalsScreen({ navigation, isInline }: { navigation: 
           }
         />
       )}
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -246,8 +254,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: 20,
+    paddingBottom: 16,
+    backgroundColor: darkColors.surfaceElevated,
+    borderBottomWidth: 1,
+    borderBottomColor: darkColors.border,
   },
   backBtn: {
     width: 40,

@@ -71,150 +71,227 @@ export class RepairCostService {
     let totalMinCostPkr = 0;
     let totalMaxCostPkr = 0;
 
-    for (const assessment of targetAssessments) {
-      // Repair vs Replace decision rules
-      let action: RepairAction = RepairAction.repair;
+    // 1. Pre-process assessments to determine Repair vs Replace actions & labor costs
+    const itemsToProcess = await Promise.all(
+      targetAssessments.map(async (assessment) => {
+        let action: RepairAction = RepairAction.repair;
 
-      if (assessment.predictedDamageType === 'glass_shatter' || assessment.predictedDamageType === 'tire_flat') {
-        action = RepairAction.replace;
-      } else if (assessment.derivedSeverity === DamageSeverity.severe) {
-        action = RepairAction.replace;
-      } else {
-        action = RepairAction.repair;
-      }
+        if (assessment.predictedDamageType === 'glass_shatter' || assessment.predictedDamageType === 'tire_flat') {
+          action = RepairAction.replace;
+        } else if (assessment.derivedSeverity === DamageSeverity.severe) {
+          action = RepairAction.replace;
+        } else {
+          action = RepairAction.repair;
+        }
 
-      // a. Get labor cost from static DB table (LaborCostRate)
-      const laborRate = await this.prisma.laborCostRate.findUnique({
+        const laborRate = await this.prisma.laborCostRate.findUnique({
+          where: {
+            partTag_action: {
+              partTag: assessment.partTag,
+              action,
+            },
+          },
+        });
+
+        const effectiveLaborRate = laborRate || {
+          id: 'default',
+          partTag: assessment.partTag,
+          action,
+          minCostPkr: action === RepairAction.repair ? 3500 : 1500,
+          maxCostPkr: action === RepairAction.repair ? 8500 : 3500,
+        };
+
+        return {
+          assessment,
+          action,
+          effectiveLaborRate,
+        };
+      }),
+    );
+
+    // 2. Identify all replacement parts that need pricing
+    const partsNeedingPrice = itemsToProcess.filter((item) => item.action === RepairAction.replace);
+    const uncachedItems: Array<{ partTag: PartTag; action: 'repair' | 'replace' }> = [];
+    const priceLookup: Record<string, { min: number; max: number; source: string }> = {};
+
+    for (const item of partsNeedingPrice) {
+      const cached = await this.prisma.partsPriceCache.findUnique({
         where: {
-          partTag_action: {
-            partTag: assessment.partTag,
-            action,
+          vehicleMake_vehicleModel_vehicleYear_partTag_action: {
+            vehicleMake: make,
+            vehicleModel: model,
+            vehicleYear: year,
+            partTag: item.assessment.partTag,
+            action: item.action,
           },
         },
       });
 
-      // Repair labor requires intensive denting/painting work (higher labor), whereas replace labor is fitting installation (lower labor)
-      const effectiveLaborRate = laborRate || {
-        id: 'default',
-        partTag: assessment.partTag,
-        action,
-        minCostPkr: action === RepairAction.repair ? 3500 : 1500,
-        maxCostPkr: action === RepairAction.repair ? 8500 : 3500,
-      };
+      if (cached) {
+        priceLookup[item.assessment.partTag] = {
+          min: cached.minPricePkr,
+          max: cached.maxPricePkr,
+          source: cached.source,
+        };
+      } else {
+        uncachedItems.push({
+          partTag: item.assessment.partTag,
+          action: 'replace',
+        });
+      }
+    }
 
-      // b. Get parts cost (Only replacement action requires purchasing a new spare part)
+    // 3. If there are uncached replacement parts, execute EXACTLY ONE Gemini batch call for all of them
+    if (uncachedItems.length > 0) {
+      try {
+        const batchResult = await this.geminiPricing.estimateBatchPartsPrice(
+          make,
+          model,
+          year,
+          uncachedItems,
+        );
+
+        for (const uncached of uncachedItems) {
+          const est = batchResult[uncached.partTag];
+          if (est) {
+            priceLookup[uncached.partTag] = {
+              min: est.minPricePkr,
+              max: est.maxPricePkr,
+              source: 'gemini_ai',
+            };
+
+            await this.prisma.partsPriceCache
+              .upsert({
+                where: {
+                  vehicleMake_vehicleModel_vehicleYear_partTag_action: {
+                    vehicleMake: make,
+                    vehicleModel: model,
+                    vehicleYear: year,
+                    partTag: uncached.partTag,
+                    action: RepairAction.replace,
+                  },
+                },
+                create: {
+                  vehicleMake: make,
+                  vehicleModel: model,
+                  vehicleYear: year,
+                  partTag: uncached.partTag,
+                  action: RepairAction.replace,
+                  minPricePkr: est.minPricePkr,
+                  maxPricePkr: est.maxPricePkr,
+                  source: 'gemini_ai',
+                },
+                update: {
+                  minPricePkr: est.minPricePkr,
+                  maxPricePkr: est.maxPricePkr,
+                  source: 'gemini_ai',
+                },
+              })
+              .catch((err) => {
+                this.logger.warn(`Failed to write Gemini batch result to parts price cache: ${err.message}`);
+              });
+          }
+        }
+      } catch (geminiErr: any) {
+        this.logger.warn(`Gemini batch pricing failed: ${geminiErr.message}. Falling back to live scrapers.`);
+      }
+
+      // 3.5. Fallback Tier 2: For any replacement parts not resolved by Gemini, query marketplace scrapers (PakWheels / OLX)
+      const stillUnresolved = uncachedItems.filter((item) => !priceLookup[item.partTag]);
+      for (const unresolved of stillUnresolved) {
+        try {
+          const scrapeResult = await this.partsPriceScraper.scrapeMarketplacePrice(
+            make,
+            model,
+            unresolved.partTag,
+            'replace',
+          );
+
+          if (scrapeResult) {
+            priceLookup[unresolved.partTag] = {
+              min: scrapeResult.minPricePkr,
+              max: scrapeResult.maxPricePkr,
+              source: scrapeResult.source,
+            };
+
+            await this.prisma.partsPriceCache
+              .upsert({
+                where: {
+                  vehicleMake_vehicleModel_vehicleYear_partTag_action: {
+                    vehicleMake: make,
+                    vehicleModel: model,
+                    vehicleYear: year,
+                    partTag: unresolved.partTag,
+                    action: RepairAction.replace,
+                  },
+                },
+                create: {
+                  vehicleMake: make,
+                  vehicleModel: model,
+                  vehicleYear: year,
+                  partTag: unresolved.partTag,
+                  action: RepairAction.replace,
+                  minPricePkr: scrapeResult.minPricePkr,
+                  maxPricePkr: scrapeResult.maxPricePkr,
+                  source: scrapeResult.source,
+                },
+                update: {
+                  minPricePkr: scrapeResult.minPricePkr,
+                  maxPricePkr: scrapeResult.maxPricePkr,
+                  source: scrapeResult.source,
+                },
+              })
+              .catch((err) => {
+                this.logger.warn(`Failed to write scraped result to parts price cache: ${err.message}`);
+              });
+          }
+        } catch (scrapeErr: any) {
+          this.logger.warn(
+            `Marketplace scraping failed for ${unresolved.partTag}: ${scrapeErr.message}`,
+          );
+        }
+      }
+    }
+
+    // 4. Construct report line items and calculate totals
+    for (const item of itemsToProcess) {
       let partsMin = 0;
       let partsMax = 0;
       let partsSource = 'none_repaired';
 
-      if (action === RepairAction.replace) {
-        const cacheKey = {
-          vehicleMake: make,
-          vehicleModel: model,
-          vehicleYear: year,
-          partTag: assessment.partTag,
-          action,
-        };
-
-        // TIER 1: Check parts_price_cache table
-        const cached = await this.prisma.partsPriceCache.findUnique({
-          where: {
-            vehicleMake_vehicleModel_vehicleYear_partTag_action: cacheKey,
-          },
-        });
-
-        if (cached) {
-          partsMin = cached.minPricePkr;
-          partsMax = cached.maxPricePkr;
-          partsSource = cached.source;
+      if (item.action === RepairAction.replace) {
+        const found = priceLookup[item.assessment.partTag];
+        if (found) {
+          partsMin = found.min;
+          partsMax = found.max;
+          partsSource = found.source;
         } else {
-          // TIER 2: Live Marketplace Scraper (PakWheels AutoStore -> OLX Pakistan)
-          const scrapeResult = await this.partsPriceScraper.scrapeMarketplacePrice(
-            make,
-            model,
-            assessment.partTag,
-            action,
-          );
-
-          if (scrapeResult) {
-            partsMin = scrapeResult.minPricePkr;
-            partsMax = scrapeResult.maxPricePkr;
-            partsSource = scrapeResult.source;
-
-            await this.prisma.partsPriceCache
-              .create({
-                data: {
-                  ...cacheKey,
-                  minPricePkr: partsMin,
-                  maxPricePkr: partsMax,
-                  source: partsSource,
-                },
-              })
-              .catch((err) => {
-                this.logger.warn(`Failed to write scrape result to parts price cache: ${err.message}`);
-              });
-          } else {
-            // TIER 3: Gemini AI Fallback
-            const geminiEstimate = await this.geminiPricing.estimatePartsPrice(
-              make,
-              model,
-              year,
-              assessment.partTag,
-              action,
-            );
-
-            if (geminiEstimate) {
-              partsMin = geminiEstimate.minPricePkr;
-              partsMax = geminiEstimate.maxPricePkr;
-              partsSource = 'gemini_ai_fallback';
-
-              await this.prisma.partsPriceCache
-                .create({
-                  data: {
-                    ...cacheKey,
-                    minPricePkr: partsMin,
-                    maxPricePkr: partsMax,
-                    source: 'gemini_ai_fallback',
-                  },
-                })
-                .catch((err) => {
-                  this.logger.warn(`Failed to write Gemini fallback to parts price cache: ${err.message}`);
-                });
-            } else {
-              // TIER 4: Hardcoded Static Safety Net
-              const fallback = await this.prisma.fallbackPartsPrice.findUnique({
-                where: {
-                  partTag_action: {
-                    partTag: assessment.partTag,
-                    action,
-                  },
-                },
-              });
-
-              if (fallback) {
-                partsMin = fallback.minPricePkr;
-                partsMax = fallback.maxPricePkr;
-              } else {
-                partsMin = 3000;
-                partsMax = 8000;
-              }
-              partsSource = 'fallback_default';
-            }
-          }
+          // Static safety net fallback
+          const fallback = await this.prisma.fallbackPartsPrice.findUnique({
+            where: {
+              partTag_action: {
+                partTag: item.assessment.partTag,
+                action: item.action,
+              },
+            },
+          });
+          partsMin = fallback ? fallback.minPricePkr : 3000;
+          partsMax = fallback ? fallback.maxPricePkr : 8000;
+          partsSource = 'fallback_default';
         }
       }
 
-      const minLineTotal = effectiveLaborRate.minCostPkr + partsMin;
-      const maxLineTotal = effectiveLaborRate.maxCostPkr + partsMax;
+      const minLineTotal = item.effectiveLaborRate.minCostPkr + partsMin;
+      const maxLineTotal = item.effectiveLaborRate.maxCostPkr + partsMax;
 
       totalMinCostPkr += minLineTotal;
       totalMaxCostPkr += maxLineTotal;
 
       lineItems.push({
-        partTag: assessment.partTag,
-        damageType: assessment.predictedDamageType,
-        action,
-        laborCost: { min: effectiveLaborRate.minCostPkr, max: effectiveLaborRate.maxCostPkr },
+        partTag: item.assessment.partTag,
+        damageType: item.assessment.predictedDamageType,
+        action: item.action,
+        laborCost: { min: item.effectiveLaborRate.minCostPkr, max: item.effectiveLaborRate.maxCostPkr },
         partsCost: { min: partsMin, max: partsMax },
         partsSource,
         lineTotal: { min: minLineTotal, max: maxLineTotal },

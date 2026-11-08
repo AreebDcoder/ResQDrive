@@ -25,7 +25,15 @@
 
 import { MotionSeverity } from '../config/motionSeverityConfig';
 import { ML_CONFIG } from '../config/mlConfig';
+import { isDemoModeActive } from '../config/transientConfig';
 import { AccidentPrediction } from './mlInferenceService';
+
+const SEVERITY_RANK: Record<MotionSeverity, number> = {
+  none: 0,
+  minor: 1,
+  moderate: 2,
+  severe: 3,
+};
 
 export interface SoundEvent {
   confidence: number;
@@ -46,13 +54,15 @@ export interface Model1CrashEvent {
   accelPeak: number;
   speedDrop: number;
   timestamp: number;
+  severityFeatures?: any;
+  evaluatedSeverity?: 'Severe' | 'Moderate' | 'Minor';
 }
 
 export interface ConfirmedAccidentTrigger {
   soundEvent: SoundEvent | null; // null if no acoustic crash was detected (e.g. music playing in car, soundproofed cabin)
   motionEvent?: MotionEvent;
   model1Event?: Model1CrashEvent;
-  combinedSeverity: 'Severe' | 'Moderate';
+  combinedSeverity: 'Severe' | 'Moderate' | 'Minor';
   timestamp: number;
 }
 
@@ -123,29 +133,46 @@ export class MultiModalFusionService {
   static recordSoundEvent(confidence: number, topClass: string): void {
     const now = Date.now();
     if (now - this.lastConfirmedTriggerTime < this.COOLDOWN_PERIOD_MS) {
-      console.log('⏸️ [MultiModalFusion] Acoustic crash event ignored due to 30-second post-trigger cooldown lockout.');
       return;
     }
+
+    const isDemo = Boolean(ML_CONFIG.SEVERITY_DEMO_MODE) || isDemoModeActive();
+    const modeTag = isDemo ? '[MultiModalFusion - Demo]' : '[MultiModalFusion - Real World]';
 
     // Refresh / reset existing 10-second timer if another crash sound arrives within the window
     if (this.soundWindowTimer) {
       clearTimeout(this.soundWindowTimer);
       this.soundWindowTimer = null;
-      console.log(`🔄 [MultiModalFusion] Repeated crash sound detected ("${topClass}"). REFRESHED 10-second coincidence window!`);
+      console.log(`${modeTag} Refresh / Restart 10s Window (Another Crash Sound Detected)`);
     } else {
-      console.log(`🔊 [MultiModalFusion] Recorded Acoustic Signature: "${topClass}" (${(confidence * 100).toFixed(1)}%). Opened 10-second coincidence window.`);
+      console.log(`${modeTag} Crash Sound Detected (YAMNet) | Confidence: ${(confidence * 100).toFixed(1)}% (Start 10s Coincidence Window)`);
     }
 
     this.lastSoundEvent = { confidence, topClass, timestamp: now };
 
     // Start 10-second expiration timer
     this.soundWindowTimer = setTimeout(() => {
-      console.log('⏱️ [MultiModalFusion] 10s sound window expired without Model 1 crash confirmation. Discarded.');
+      if (isDemo) {
+        console.log('[MultiModalFusion - Demo] 10s window expired for crash sound without hand motion coincidence. Discarded.');
+      } else {
+        console.log('[MultiModalFusion - Real World] 10s sound window expired without Model 1 crash (Model 1 remained normal driving / near miss). Ignored & discarded without countdown (external sound / tire burnout).');
+      }
       this.lastSoundEvent = null;
       this.soundWindowTimer = null;
     }, this.COINCIDENCE_WINDOW_MS);
 
     this.evaluateCoincidence();
+  }
+
+  /**
+   * Called in Real Mode when Model 1 evaluates the telemetry buffer and predicts 'normal_driving' or 'near_miss'.
+   * If a crash sound was detected, we DO NOT prematurely abort the 10-second window.
+   * As per requirements: If Model 1 says normal driving / near miss during the 10-second window, ignore it (do not trigger countdown).
+   * If the full 10 seconds expire without Model 1 detecting a crash, the sound window timer will safely discard it.
+   */
+  static recordModel1NormalDrivingEvent(prediction: AccidentPrediction = 'normal_driving'): void {
+    if (isDemoModeActive() || ML_CONFIG.SEVERITY_DEMO_MODE) return;
+    // Intentionally keep soundWindowTimer alive. We do NOT clear lastSoundEvent here so the full 10s window can run.
   }
 
   /**
@@ -156,26 +183,28 @@ export class MultiModalFusionService {
     prediction: AccidentPrediction,
     probabilities: Record<AccidentPrediction, number>,
     accelPeak: number = 0,
-    speedDrop: number = 0
+    speedDrop: number = 0,
+    severityFeatures?: any,
+    evaluatedSeverity?: 'Severe' | 'Moderate' | 'Minor'
   ): void {
+    if (isDemoModeActive() || ML_CONFIG.SEVERITY_DEMO_MODE) return;
     if (prediction !== 'crash') {
       return; // Non-crash predictions do not qualify
     }
 
     const now = Date.now();
     if (now - this.lastConfirmedTriggerTime < this.COOLDOWN_PERIOD_MS) {
-      console.log('⏸️ [MultiModalFusion] Model 1 crash event ignored due to 30-second post-trigger cooldown lockout.');
       return;
     }
 
     if (this.model1WindowTimer) {
       clearTimeout(this.model1WindowTimer);
       this.model1WindowTimer = null;
-      console.log('🔄 [MultiModalFusion] Repeated Model 1 crash prediction received. REFRESHED 10-second window.');
-    } else {
-      const probStr = (probabilities?.crash ? (probabilities.crash * 100).toFixed(1) : '90.0') + '%';
-      console.log(`🤖 [MultiModalFusion] Recorded Model 1 CRASH Prediction (${probStr}, a_peak=${accelPeak.toFixed(2)}g, drop=${speedDrop.toFixed(1)}km/h). 10-second window OPEN.`);
     }
+
+    const probStr = (probabilities?.crash ? (probabilities.crash * 100).toFixed(1) : '90.0') + '%';
+    const sevLog = evaluatedSeverity ? ` | Model 2 Severity: ${evaluatedSeverity.toUpperCase()}` : '';
+    console.log(`[Model 1 (Accident Detector)] Model 1 predicts 'crash' (${probStr}, a_peak=${accelPeak.toFixed(2)}g, drop=${speedDrop.toFixed(1)}km/h)${sevLog} -> Start 10s Window for Voice/Sound Confirmation`);
 
     this.lastModel1CrashEvent = {
       prediction,
@@ -183,20 +212,30 @@ export class MultiModalFusionService {
       accelPeak,
       speedDrop,
       timestamp: now,
+      severityFeatures,
+      evaluatedSeverity,
     };
 
-    // Start 10-second timer:
-    // If NO acoustic crash sound arrives within 10s, DO NOT DISCARD!
-    // The user might be playing loud music in the cabin or mic was muffled.
-    // Since Model 1 authoritatively predicted a vehicle crash, proceed with audio_detected = FALSE:
+    // If acoustic confirmation was ALREADY detected within the 10-second window:
+    if (this.lastSoundEvent && (now - this.lastSoundEvent.timestamp <= this.COINCIDENCE_WINDOW_MS)) {
+      this.evaluateCoincidence();
+      return;
+    }
+
+    // Start 10-second window waiting for acoustic / voice confirmation.
+    // If NO voice/sound detected in 10s: proceed to countdown anyway
+    // (soundproofed cabin or loud music in car could prevent acoustic detection; critical accident must NOT be ignored).
     this.model1WindowTimer = setTimeout(() => {
       if (this.lastModel1CrashEvent) {
-        console.log('📻 [MultiModalFusion] 10s elapsed with Model 1 CRASH but NO acoustic crash sound (e.g. in-car music). Continuing pipeline with audio_detected = FALSE!');
+        console.log('[MultiModalFusion - Real World] 10s window elapsed with no crash sound detected (soundproofed cabin / music playing in car). Proceeding to countdown on Model 1 kinetic crash to ensure critical accident is not ignored!');
+        const fallbackSeverity =
+          this.lastModel1CrashEvent.evaluatedSeverity ||
+          (this.lastModel1CrashEvent.accelPeak >= 4.0 ? 'Severe' : 'Moderate');
 
         const trigger: ConfirmedAccidentTrigger = {
-          soundEvent: null, // No acoustic sound detected
+          soundEvent: null, // No acoustic confirmation (soundproofed / loud music)
           model1Event: this.lastModel1CrashEvent,
-          combinedSeverity: this.lastModel1CrashEvent.accelPeak >= 4.0 ? 'Severe' : 'Moderate',
+          combinedSeverity: fallbackSeverity,
           timestamp: Date.now(),
         };
 
@@ -208,8 +247,11 @@ export class MultiModalFusionService {
   }
 
   /**
-   * Called when motion sensor fusion detects a 'moderate' or 'severe' impact.
-   * In Demo Mode (FYP Presentation), this satisfies the kinetic requirement.
+   * Called when motion sensor fusion detects an impact.
+   * In Demo Mode (FYP Presentation):
+   * When a crash severity is predicted (e.g. Minor), locks it for 10 seconds and listens for crash sound.
+   * Does NOT randomly throw lower/equal predictions during the 10-second lock window.
+   * ONLY upgrades and logs if a HIGHER severity is observed within the 10-second window.
    */
   static recordMotionEvent(
     severity: MotionSeverity,
@@ -218,25 +260,84 @@ export class MultiModalFusionService {
     mlSeverity?: MotionSeverity,
     mlConfidence?: number
   ): void {
-    if (severity === 'none' || severity === 'minor') return;
+    const isDemo = Boolean(ML_CONFIG.SEVERITY_DEMO_MODE) || isDemoModeActive();
+    if (!isDemo && (severity === 'none' || severity === 'minor')) return;
+
+    // In demo mode: accept intentional hand motion/shake (>= 1.25g or rotation >= 80°/s or moderate/severe)
+    if (isDemo) {
+      const isActualShake =
+        severity === 'severe' ||
+        severity === 'moderate' ||
+        accelG >= 1.25 ||
+        (accelG >= 1.15 && gyroDegPerSec >= 80);
+      if (!isActualShake) return;
+    }
 
     const now = Date.now();
     if (now - this.lastConfirmedTriggerTime < this.COOLDOWN_PERIOD_MS) {
-      console.log('⏸️ [MultiModalFusion] Motion crash event ignored due to 30-second post-trigger cooldown lockout.');
       return;
     }
 
+    if (isDemo) {
+      // ═════════ DEMO MODE LOCKING & UPGRADE LOGIC ═════════
+      if (this.lastMotionEvent) {
+        const currentRank = SEVERITY_RANK[this.lastMotionEvent.severity] || 0;
+        const newRank = SEVERITY_RANK[severity] || 0;
+
+        // If lower or equal severity: DO NOT randomly throw or overwrite. Keep current prediction locked.
+        if (newRank <= currentRank) {
+          return;
+        }
+
+        // HIGHER severity observed! Upgrade locked severity and refresh 10s window.
+        if (this.motionWindowTimer) {
+          clearTimeout(this.motionWindowTimer);
+          this.motionWindowTimer = null;
+        }
+
+        this.lastMotionEvent = { severity, accelG, gyroDegPerSec, timestamp: now };
+        const mlInfo = mlSeverity
+          ? ` | Model 2 (On-Device RF): ${mlSeverity.toUpperCase()} (${((mlConfidence || 0) * 100).toFixed(1)}%)`
+          : '';
+        console.log(
+          `[MultiModalFusion - Demo] Severity Upgraded to: ${severity.toUpperCase()} (${accelG.toFixed(2)}g / ${gyroDegPerSec.toFixed(1)}°/s)${mlInfo}. Locked for 10s — Looking for crash sound...`
+        );
+      } else {
+        // Initial shake: Lock it for 10 seconds!
+        if (this.motionWindowTimer) {
+          clearTimeout(this.motionWindowTimer);
+          this.motionWindowTimer = null;
+        }
+
+        this.lastMotionEvent = { severity, accelG, gyroDegPerSec, timestamp: now };
+        const mlInfo = mlSeverity
+          ? ` | Model 2 (On-Device RF): ${mlSeverity.toUpperCase()} (${((mlConfidence || 0) * 100).toFixed(1)}%)`
+          : '';
+        console.log(
+          `[MultiModalFusion - Demo] Recorded Motion Signature: ${severity.toUpperCase()} (${accelG.toFixed(2)}g / ${gyroDegPerSec.toFixed(1)}°/s)${mlInfo}. Locked for 10s — Looking for crash sound...`
+        );
+      }
+
+      this.motionWindowTimer = setTimeout(() => {
+        if (this.lastMotionEvent) {
+          console.log(`[MultiModalFusion - Demo] 10s window expired for ${this.lastMotionEvent.severity.toUpperCase()} motion without crash sound. Window Expired / Discarded.`);
+          this.lastMotionEvent = null;
+          this.motionWindowTimer = null;
+        }
+      }, this.COINCIDENCE_WINDOW_MS);
+
+      this.evaluateCoincidence();
+      return;
+    }
+
+    // Real Mode fallback
     if (this.motionWindowTimer) {
       clearTimeout(this.motionWindowTimer);
       this.motionWindowTimer = null;
     }
 
     this.lastMotionEvent = { severity, accelG, gyroDegPerSec, timestamp: now };
-    const mlInfo = mlSeverity ? ` | ML Model: ${mlSeverity.toUpperCase()} (${((mlConfidence || 0) * 100).toFixed(1)}%)` : '';
-    console.log(`🚗 [MultiModalFusion] Recorded Motion Signature: ${severity.toUpperCase()} (${accelG.toFixed(2)}g / ${gyroDegPerSec.toFixed(1)}°/s)${mlInfo}.`);
-
     this.motionWindowTimer = setTimeout(() => {
-      console.log('⏱️ [MultiModalFusion] 10s motion window expired without acoustic crash coincidence. Discarded.');
       this.lastMotionEvent = null;
       this.motionWindowTimer = null;
     }, this.COINCIDENCE_WINDOW_MS);
@@ -251,7 +352,7 @@ export class MultiModalFusionService {
    */
   private static evaluateCoincidence(): void {
     const now = Date.now();
-    const isDemo = ML_CONFIG.SEVERITY_DEMO_MODE;
+    const isDemo = Boolean(ML_CONFIG.SEVERITY_DEMO_MODE) || isDemoModeActive();
 
     if (isDemo) {
       // ═══ DEMO MODE (FYP PRESENTATION) ═══
@@ -261,12 +362,14 @@ export class MultiModalFusionService {
 
       const timeDeltaMs = Math.abs(this.lastSoundEvent.timestamp - this.lastMotionEvent.timestamp);
       if (timeDeltaMs <= this.COINCIDENCE_WINDOW_MS) {
-        console.log(`🚨 [MultiModalFusion - DEMO] COINCIDENCE CONFIRMED! Acoustic & Motion co-occurred within ${(timeDeltaMs / 1000).toFixed(2)}s.`);
+        console.log(`[MultiModalFusion - DEMO] ▲ COINCIDENCE CONFIRMED (trigger: true)! Acoustic & Hand Motion co-occurred within ${(timeDeltaMs / 1000).toFixed(2)}s.`);
 
-        const combinedSeverity: 'Severe' | 'Moderate' =
-          this.lastMotionEvent.severity === 'severe' || this.lastSoundEvent.confidence >= 0.75
+        const combinedSeverity: 'Severe' | 'Moderate' | 'Minor' =
+          this.lastMotionEvent.severity === 'severe' || this.lastMotionEvent.accelG >= 4.0
             ? 'Severe'
-            : 'Moderate';
+            : this.lastMotionEvent.severity === 'moderate' || this.lastMotionEvent.accelG >= 3.0
+              ? 'Moderate'
+              : 'Minor';
 
         const trigger: ConfirmedAccidentTrigger = {
           soundEvent: this.lastSoundEvent,
@@ -293,12 +396,15 @@ export class MultiModalFusionService {
 
       const timeDeltaMs = Math.abs(this.lastSoundEvent.timestamp - this.lastModel1CrashEvent.timestamp);
       if (timeDeltaMs <= this.COINCIDENCE_WINDOW_MS) {
-        console.log(`🚨 [MultiModalFusion - REAL] COINCIDENCE CONFIRMED! Acoustic Crash ("${this.lastSoundEvent.topClass}") & Model 1 Crash co-occurred within ${(timeDeltaMs / 1000).toFixed(2)}s!`);
+        const remainingSec = Math.max(0, (this.COINCIDENCE_WINDOW_MS - timeDeltaMs) / 1000).toFixed(1);
+        console.log(`[MultiModalFusion - Real World] ▲ BOTH SIGNALS CONFIRMED within 10s! (Crash Sound ${(this.lastSoundEvent.confidence * 100).toFixed(1)}% + Model 1 Crash within ${(timeDeltaMs / 1000).toFixed(2)}s). Discarding remaining ${remainingSec}s window and proceeding to countdown immediately.`);
 
         const combinedSeverity: 'Severe' | 'Moderate' =
-          this.lastModel1CrashEvent.accelPeak >= 4.0 || this.lastSoundEvent.confidence >= 0.75
-            ? 'Severe'
-            : 'Moderate';
+          this.lastModel1CrashEvent.evaluatedSeverity
+            ? (this.lastModel1CrashEvent.evaluatedSeverity === 'Minor' ? 'Moderate' : this.lastModel1CrashEvent.evaluatedSeverity)
+            : (this.lastModel1CrashEvent.accelPeak >= 4.0 || this.lastSoundEvent.confidence >= 0.75
+                ? 'Severe'
+                : 'Moderate');
 
         const trigger: ConfirmedAccidentTrigger = {
           soundEvent: this.lastSoundEvent,

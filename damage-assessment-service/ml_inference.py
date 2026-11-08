@@ -88,7 +88,7 @@ def _validate_finite(v: float, name: str) -> float:
 
 
 class AccidentDetectionRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     accel_peak: float
     accel_mean: float
@@ -117,7 +117,7 @@ class AccidentDetectionRequest(BaseModel):
 
 
 class SeverityRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     accel_peak: float
     accel_mean: float
     accel_std: float

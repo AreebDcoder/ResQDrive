@@ -8,9 +8,9 @@ import { dispatchEmergencyAlert } from '../../utils/emergencyFallback';
 import { getSafeDeviceLocation } from '../../utils/location';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { logoutAction, setTokens } from '../../store/slices/authSlice';
-import { classifyMotionSeverity } from '../../config/motionSeverityConfig';
+import { classifyMotionSeverity, MotionSeverity } from '../../config/motionSeverityConfig';
 import { ML_CONFIG } from '../../config/mlConfig';
-import { IS_DEMO_MODE, setDemoMode } from '../../config/transientConfig';
+import { IS_DEMO_MODE, isDemoModeActive, setDemoMode } from '../../config/transientConfig';
 import { ImpactFeatureExtractor } from '../../services/impactFeatureExtractor';
 import { MlInferenceService } from '../../services/mlInferenceService';
 import { MultiModalFusionService } from '../../services/multiModalFusionService';
@@ -98,50 +98,7 @@ export default function DriverHome({ navigation }: { navigation: AppNavigation }
     setDemoMode(val);
   };
 
-  const isEvaluatingModel1Ref = React.useRef(false);
-  const lastModel1EvalTimeRef = React.useRef(0);
 
-  const evaluateModel1Accident = React.useCallback(async (triggerReason: string) => {
-    if (ML_CONFIG.SEVERITY_DEMO_MODE) return;
-
-    const now = Date.now();
-    if (isEvaluatingModel1Ref.current || (now - lastModel1EvalTimeRef.current < 500)) {
-      return; // Debounce rapid invocations within 500ms
-    }
-
-    isEvaluatingModel1Ref.current = true;
-    lastModel1EvalTimeRef.current = now;
-
-    try {
-      const window = sensorSourceManager.getSensorWindow();
-      if (!window?.samples || window.samples.length === 0) {
-        return;
-      }
-
-      const adFeatures = ImpactFeatureExtractor.extractAccidentDetectionFeatures(window);
-      console.log(`🤖 [Model 1 Trigger (${triggerReason})] Evaluating VZCrash features: a_peak=${adFeatures.accel_peak}g, delta_v=${adFeatures.speed_drop}km/h, jerk_peak=${adFeatures.jerk_peak}g/s`);
-
-      const adRes = await MlInferenceService.detectAccident(adFeatures);
-      if (adRes) {
-        console.log(`🤖 [Model 1 Result] Prediction: ${adRes.prediction.toUpperCase()} (crash prob: ${(adRes.probabilities?.crash * 100 || 0).toFixed(1)}%)`);
-
-        if (adRes.prediction === 'crash') {
-          MultiModalFusionService.recordModel1CrashEvent(
-            adRes.prediction,
-            adRes.probabilities,
-            adFeatures.accel_peak,
-            adFeatures.speed_drop
-          );
-        } else {
-          console.log(`ℹ️ [Model 1 Result] Classified as "${adRes.prediction}". Not a vehicular crash.`);
-        }
-      }
-    } catch (err) {
-      console.warn('[Model 1] Error during evaluation:', err);
-    } finally {
-      isEvaluatingModel1Ref.current = false;
-    }
-  }, []);
 
   // Background fetch vehicles and contacts on Dashboard mount
   React.useEffect(() => {
@@ -175,108 +132,7 @@ export default function DriverHome({ navigation }: { navigation: AppNavigation }
     return unsubscribe;
   }, [dispatch]);
 
-  React.useEffect(() => {
-    MultiModalFusionService.subscribeToConfirmedAccidents(async (trigger) => {
-      const loc = await getSafeDeviceLocation();
-      const lat = loc?.latitude ?? FALLBACK_LAT;
-      const lng = loc?.longitude ?? FALLBACK_LNG;
-
-      // Extract sensor window and severity features for Model 2
-      const window = sensorSourceManager.getSensorWindow();
-      const audioConf = trigger.soundEvent ? trigger.soundEvent.confidence : 0.0;
-      const severityFeatures = ImpactFeatureExtractor.extractSeverityFeatures(window, audioConf);
-      console.log(`📊 [Model 2 Input] 19th Feature audio_detected = ${severityFeatures.audio_detected} (${Boolean(severityFeatures.audio_detected)})`);
-
-      // Evaluate Model 2 (Severity Assessor) for authoritative Minor / Moderate / Severe classification
-      let finalSeverity: 'Severe' | 'Moderate' | 'Minor' = trigger.combinedSeverity;
-      try {
-        console.log('🤖 [Model 2 VZCrash] Evaluating accident severity (19 features)...');
-        const sevRes = await MlInferenceService.assessSeverity(severityFeatures);
-        if (sevRes?.severity) {
-          finalSeverity = sevRes.severity;
-          console.log(`🤖 [Model 2 Result] Evaluated Severity: ${finalSeverity.toUpperCase()} | Probabilities:`, sevRes.probabilities);
-        }
-      } catch (sevErr) {
-        console.warn('[Model 2 VZCrash] Severity assessment error, falling back to trigger severity:', sevErr);
-      }
-
-      const countdownSeconds = finalSeverity === 'Severe' ? 10 : 20;
-
-      console.log(`📍 Got precise location: Lat ${lat}, Lng ${lng}. Launching Countdown (${finalSeverity}, ${countdownSeconds}s)`);
-      navigation.navigate('Countdown', {
-        latitude: lat,
-        longitude: lng,
-        severity: finalSeverity,
-        countdownSeconds,
-        severityFeatures,
-      });
-    });
-
-    // 2. Feed YAMNet acoustic crash events into MultiModalFusionService
-    CrashSoundDetectionService.subscribeToCrashEvents((confidence, topClass) => {
-      MultiModalFusionService.recordSoundEvent(confidence, topClass);
-
-      // In Real Mode, if Model 1 hasn't confirmed yet, immediately evaluate recent sensor telemetry
-      // in case mechanical impact occurred milliseconds before acoustic detection
-      if (!ML_CONFIG.SEVERITY_DEMO_MODE) {
-        evaluateModel1Accident('acoustic_trigger');
-      }
-    });
-
-    if (preferences?.drivingModeEnabled) {
-      CrashSoundDetectionService.startMonitoring();
-    } else {
-      CrashSoundDetectionService.stopMonitoring();
-    }
-
-    return () => {
-      CrashSoundDetectionService.stopMonitoring();
-    };
-  }, [preferences?.drivingModeEnabled, evaluateModel1Accident]);
-
-  React.useEffect(() => {
-    if (preferences?.drivingModeEnabled) {
-      // 3. Feed Accelerometer/Gyroscope motion events into MultiModalFusionService
-      sensorSourceManager.onSensorEvent((reading) => {
-        const severity = reading.motionSeverity || classifyMotionSeverity(reading.accelG, reading.gyroDegPerSec);
-
-        if (ML_CONFIG.SEVERITY_DEMO_MODE) {
-          // Demo Mode (FYP Presentation): Hand-shake feeds physical severity directly into fusion
-          if (severity === 'severe' || severity === 'moderate') {
-            const mlLog = reading.mlClassifiedSeverity ? ` | ML Prediction: ${reading.mlClassifiedSeverity.toUpperCase()} (${((reading.mlConfidence || 0) * 100).toFixed(1)}%)` : '';
-            console.log(`🚗 [Motion Demo] ${severity.toUpperCase()} impact signature detected (${reading.accelG.toFixed(2)}g / ${reading.gyroDegPerSec.toFixed(1)}°/s)${mlLog}. Feeding into MultiModalFusionService...`);
-            MultiModalFusionService.recordMotionEvent(
-              severity,
-              reading.accelG,
-              reading.gyroDegPerSec,
-              reading.mlClassifiedSeverity,
-              reading.mlConfidence
-            );
-          } else if (severity === 'minor') {
-            const mlLog = reading.mlClassifiedSeverity ? ` | ML Prediction: ${reading.mlClassifiedSeverity.toUpperCase()} (${((reading.mlConfidence || 0) * 100).toFixed(1)}%)` : '';
-          }
-        } else {
-          // Real-World Road Mode (Production ML Model 1 & Physics Fusion):
-          // Run VZCrash Random Forest inference whenever significant kinetic disruption occurs
-          // OR if acoustic window is currently waiting for kinetic confirmation!
-          const isImpactMotion = severity === 'severe' || severity === 'moderate' || reading.accelG >= 1.5;
-          const isSoundWaiting = MultiModalFusionService.isSoundWindowActive();
-
-          if (isImpactMotion || isSoundWaiting) {
-            evaluateModel1Accident(isImpactMotion ? 'motion_impact' : 'pending_sound_window');
-          }
-        }
-      });
-
-      sensorSourceManager.start();
-    } else {
-      sensorSourceManager.stop();
-    }
-
-    return () => {
-      sensorSourceManager.stop();
-    };
-  }, [preferences?.drivingModeEnabled, evaluateModel1Accident]);
+  // Note: Telemetry, sound monitoring, and fusion listeners are centrally managed in DriverNavigator.tsx.
 
   const handleQuickCall = () => {
     if (primaryContact) {
@@ -684,60 +540,12 @@ export default function DriverHome({ navigation }: { navigation: AppNavigation }
                   style={styles.menuItem}
                   onPress={() => {
                     setIsDrawerOpen(false);
-                    navigation.navigate('CrashSoundDemo');
-                  }} accessibilityRole="button"
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                    <Ionicons name="mic-outline" size={20} color={colors.danger[500]} style={{ marginRight: 12 }} />
-                    <Text style={styles.menuItemText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Crash Sound Detection</Text>
-                  </View>
-                  <Text style={styles.menuItemArrow} allowFontScaling={true} maxFontSizeMultiplier={1.5}>›</Text>
-                </TouchableOpacity>
-              )}
-
-              {__DEV__ && (
-                <TouchableOpacity
-                  style={styles.menuItem}
-                  onPress={() => {
-                    setIsDrawerOpen(false);
                     navigation.navigate('BleSensorDemo');
                   }} accessibilityRole="button"
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                     <Ionicons name="bluetooth-outline" size={20} color={colors.danger[500]} style={{ marginRight: 12 }} />
                     <Text style={styles.menuItemText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>BLE Sensor Diagnostics</Text>
-                  </View>
-                  <Text style={styles.menuItemArrow} allowFontScaling={true} maxFontSizeMultiplier={1.5}>›</Text>
-                </TouchableOpacity>
-              )}
-
-              {__DEV__ && (
-                <TouchableOpacity
-                  style={styles.menuItem}
-                  onPress={() => {
-                    setIsDrawerOpen(false);
-                    navigation.navigate('SeverityDemo');
-                  }} accessibilityRole="button"
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                    <Ionicons name="speedometer-outline" size={20} color={colors.danger[500]} style={{ marginRight: 12 }} />
-                    <Text style={styles.menuItemText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>FYP Severity Demo</Text>
-                  </View>
-                  <Text style={styles.menuItemArrow} allowFontScaling={true} maxFontSizeMultiplier={1.5}>›</Text>
-                </TouchableOpacity>
-              )}
-
-              {__DEV__ && (
-                <TouchableOpacity
-                  style={styles.menuItem}
-                  onPress={() => {
-                    setIsDrawerOpen(false);
-                    navigation.navigate('VoiceCommandDemo');
-                  }} accessibilityRole="button"
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                    <Ionicons name="volume-high-outline" size={20} color={colors.danger[500]} style={{ marginRight: 12 }} />
-                    <Text style={styles.menuItemText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Voice Commands</Text>
                   </View>
                   <Text style={styles.menuItemArrow} allowFontScaling={true} maxFontSizeMultiplier={1.5}>›</Text>
                 </TouchableOpacity>

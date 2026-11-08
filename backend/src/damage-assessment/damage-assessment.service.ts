@@ -3,8 +3,32 @@ import { PrismaService } from '../prisma/prisma.service';
 import { UploadService } from '../upload/upload.service';
 import { ConfigService } from '@nestjs/config';
 import { CreateAssessmentDto } from './dto/create-assessment.dto';
+import { PartTag, DamageType } from '@prisma/client';
 import axios from 'axios';
 import * as FormData from 'form-data';
+
+function normalizeDamageType(rawType?: string): DamageType {
+  const clean = (rawType || '').toLowerCase().trim().replace(/[\s-]+/g, '_');
+  if (clean === 'shattered_glass' || clean === 'glass_shatter' || clean === 'glass') {
+    return DamageType.glass_shatter;
+  }
+  if (clean === 'broken_lamp' || clean === 'lamp_broken' || clean === 'lamp' || clean === 'headlight') {
+    return DamageType.lamp_broken;
+  }
+  if (clean === 'flat_tire' || clean === 'tire_flat' || clean === 'tire') {
+    return DamageType.tire_flat;
+  }
+  if (clean === 'scratch' || clean === 'scratches') {
+    return DamageType.scratch;
+  }
+  if (clean === 'crack' || clean === 'cracks') {
+    return DamageType.crack;
+  }
+  if (clean === 'dent' || clean === 'dents') {
+    return DamageType.dent;
+  }
+  return DamageType.dent;
+}
 
 @Injectable()
 export class DamageAssessmentService {
@@ -41,7 +65,7 @@ export class DamageAssessmentService {
         headers: {
           ...formData.getHeaders(),
         },
-        timeout: 30000, // 30 seconds timeout for PyTorch YOLO inference & cold starts
+        timeout: 60000, // 60 seconds timeout for PyTorch YOLO inference & cold starts
       });
       predictData = response.data;
     } catch (err: any) {
@@ -58,25 +82,76 @@ export class DamageAssessmentService {
 
     // 4. Save metadata in PostgreSQL database using Prisma (only reached if photo was verified as a car)
     try {
-      const assessment = await this.prisma.damageAssessment.create({
+      // Auto-detect part tag from YOLO car parts model if not manually chosen by user
+      const candidateTag = dto.partTag || predictData.detected_part;
+      const validPartTag = candidateTag && Object.values(PartTag).includes(candidateTag as PartTag)
+        ? (candidateTag as PartTag)
+        : PartTag.other;
+
+      const primaryDamageType = normalizeDamageType(predictData.damage_type);
+
+      const primaryAssessment = await this.prisma.damageAssessment.create({
         data: {
           userId,
           vehicleId: dto.vehicleId || null,
           incidentId: dto.incidentId || null,
           photoUrl,
-          predictedDamageType: predictData.damage_type,
+          predictedDamageType: primaryDamageType,
           confidenceScore: predictData.confidence,
           derivedSeverity: predictData.severity,
           inferenceTimeMs: predictData.inference_time_ms || null,
           modelVersion: 'cardd_v1',
-          partTag: dto.partTag || 'other',
+          partTag: validPartTag,
         },
       });
 
+      const assessmentIds = [primaryAssessment.id];
+
+      // Multi-part persistence: If multiple distinct damaged parts were detected on the vehicle,
+      // create linked assessment entries for each secondary damaged part so that:
+      // 1) History logs every affected panel
+      // 2) Repair Cost estimation accounts for all damaged parts on the car
+      const damagedParts = Array.isArray(predictData.damaged_parts) ? predictData.damaged_parts : [];
+      const secondaryDamagedParts = damagedParts.filter((dp: any) => dp.part_tag !== validPartTag);
+
+      for (const part of secondaryDamagedParts) {
+        const secTag = Object.values(PartTag).includes(part.part_tag as PartTag)
+          ? (part.part_tag as PartTag)
+          : PartTag.other;
+
+        try {
+          const secDamageType = normalizeDamageType(part.damage_type);
+          const secAssessment = await this.prisma.damageAssessment.create({
+            data: {
+              userId,
+              vehicleId: dto.vehicleId || null,
+              incidentId: dto.incidentId || null,
+              photoUrl,
+              predictedDamageType: secDamageType,
+              confidenceScore: part.confidence || 0.5,
+              derivedSeverity: part.severity || 'moderate',
+              inferenceTimeMs: predictData.inference_time_ms || null,
+              modelVersion: 'cardd_v1',
+              partTag: secTag,
+            },
+          });
+          assessmentIds.push(secAssessment.id);
+        } catch (secErr: any) {
+          this.logger.warn(`Failed to create secondary assessment for part ${part.part_tag}: ${secErr.message}`);
+        }
+      }
+
       return {
-        ...assessment,
+        ...primaryAssessment,
         allScores: predictData.all_scores,
         lowConfidenceWarning: predictData.low_confidence_warning ?? false,
+        detectedPart: validPartTag,
+        detectedPartLabel: predictData.detected_part_label,
+        damagedParts: predictData.damaged_parts || [],
+        totalDamagedPartsCount: predictData.total_damaged_parts_count || (damagedParts.length || 1),
+        createdAssessmentIds: assessmentIds,
+        detectedParts: predictData.detected_parts || [],
+        detections: predictData.detections || [],
       };
     } catch (err: any) {
       this.logger.error(`Database save failed for damage assessment: ${err.message}`);

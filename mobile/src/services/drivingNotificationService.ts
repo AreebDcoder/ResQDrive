@@ -62,9 +62,11 @@ export class DrivingNotificationService {
           body: 'ResQDrive crash sensor tracking is running in the background.',
           sound: false,
           sticky: true,
-          color: '#d32f2f',
+          color: '#E53935',
+          categoryIdentifier: 'driving-mode',
+          data: { type: 'driving-mode' },
         },
-        trigger: null,
+        trigger: (Platform.OS === 'android' ? { channelId: 'driving-mode-channel' } : null) as any,
       });
 
     } catch (error) {

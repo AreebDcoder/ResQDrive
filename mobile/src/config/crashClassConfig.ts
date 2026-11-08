@@ -1,28 +1,59 @@
 export const CRASH_RELEVANT_CLASS_NAMES = [
+  'Crash',
+  'Crunch',
+  'Bang',
+  'Slam',
+  'Thump',
   'Glass',
   'Shatter',
-  'Explosion',
-  'Boom',
   'Skidding',
   'Tire squeal',
+  'Squeal',
+  'Clatter',
+  'Explosion',
+  'Boom',
   'Vehicle',
-  'Crash',
 ] as const;
 
 export type CrashRelevantClassName = (typeof CRASH_RELEVANT_CLASS_NAMES)[number];
 
-// Resolved index mapping from YAMNet audioset class map:
-// 'Glass': 435, 'Shatter': 437, 'Explosion': 420, 'Boom': 430, 'Skidding': 306, 'Tire squeal': 307, 'Vehicle': 294, 'Crash': 463 (Smash, crash)
-export const CRASH_CLASS_INDICES: number[] = [435, 437, 420, 430, 306, 307, 294, 463];
+// Resolved index mapping from YAMNet audioset class map (521 classes):
+// Core vehicle crash classes - metal crumple/crunch, collision bangs, slams, tires skidding, glass shatter:
+// 463: Smash, crash | 493: Crunch | 460: Bang | 352: Slam | 454: Thump, thud
+// 435: Glass | 437: Shatter | 306: Skidding | 307: Tire squeal | 479: Squeal | 483: Clatter
+export const CORE_VEHICLE_CRASH_INDICES: number[] = [
+  463, // Smash, crash
+  493, // Crunch (metal crunching/crumpling)
+  460, // Bang (metallic impact bang)
+  352, // Slam (vehicle collision body slam)
+  454, // Thump, thud (sub-frequency vehicle impact thud)
+  435, // Glass (breaking glass)
+  437, // Shatter (windshield shattering)
+  306, // Skidding (tires skidding on pavement)
+  307, // Tire squeal
+  479, // Squeal (screeching tires/brakes)
+  483, // Clatter (debris/parts clattering)
+];
 
-// Core vehicle crash classes - metal crumple, tires skidding on pavement, glass shattering
-export const CORE_VEHICLE_CRASH_INDICES: number[] = [463, 306, 307, 435, 437];
+// Vehicle acoustic context (automobile/engine/road presence)
+export const VEHICLE_CLASS_INDEX = 294; // Vehicle
+export const VEHICLE_CLASS_INDICES: number[] = [
+  294, // Vehicle
+  300, // Motor vehicle (road)
+  301, // Car
+  308, // Car passing by
+  320, // Motorcycle
+  321, // Traffic noise, roadway noise
+];
 
-// Vehicle presence index (automobile/engine acoustic context)
-export const VEHICLE_CLASS_INDEX = 294;
+// Secondary burst classes
+export const SECONDARY_BURST_INDICES: number[] = [420, 430]; // Explosion, Boom
 
-// Secondary burst classes (susceptible to voice plosives, breath, microphone handling)
-export const SECONDARY_BURST_INDICES: number[] = [420, 430];
+export const CRASH_CLASS_INDICES: number[] = [
+  ...CORE_VEHICLE_CRASH_INDICES,
+  ...SECONDARY_BURST_INDICES,
+  ...VEHICLE_CLASS_INDICES,
+];
 
 // Human speech, vocalizations, breathing, coughing (Audioset classes 0-45)
 export const SPEECH_AND_VOCAL_CLASS_INDICES: number[] = [
@@ -69,14 +100,25 @@ export const SPEECH_AND_VOCAL_CLASS_INDICES: number[] = [
 ];
 
 export const CLASS_INDEX_TO_NAME: Record<number, CrashRelevantClassName> = {
+  463: 'Crash',
+  493: 'Crunch',
+  460: 'Bang',
+  352: 'Slam',
+  454: 'Thump',
   435: 'Glass',
   437: 'Shatter',
-  420: 'Explosion',
-  430: 'Boom',
   306: 'Skidding',
   307: 'Tire squeal',
+  479: 'Squeal',
+  483: 'Clatter',
+  420: 'Explosion',
+  430: 'Boom',
   294: 'Vehicle',
-  463: 'Crash',
+  300: 'Vehicle',
+  301: 'Vehicle',
+  308: 'Vehicle',
+  320: 'Vehicle',
+  321: 'Vehicle',
 };
 
 export const CRASH_CONFIDENCE_THRESHOLD = 0.40;

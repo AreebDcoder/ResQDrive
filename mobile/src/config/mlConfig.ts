@@ -10,7 +10,7 @@ export const ML_CONFIG = {
    * false => PRODUCTION MODE: Full production pipeline:
    *          Sensors -> VZCrash Accident RF -> 20s Countdown -> Severity RF -> Emergency Response
    */
-  SEVERITY_DEMO_MODE: true,
+  SEVERITY_DEMO_MODE: false,
 
   /**
    * DEMO_DISPATCH_ENABLED:

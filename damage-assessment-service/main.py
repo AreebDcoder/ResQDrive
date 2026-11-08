@@ -7,12 +7,12 @@
 # 1. Car-Verification Gate (MobileNetV2 ImageNet):
 #    Verifies if the photo contains a car or car part before damage evaluation.
 #
-# 2. YOLO Object Detection Model (best (1).pt / best.pt):
+# 2. YOLO Object Detection Model (trained.pt):
 #    Detects damage classes with bounding box localization:
 #    ["dent", "scratch", "crack", "glass shatter", "lamp broken", "tire flat"].
 #
-# 3. Standby Classifier (cardd_model.tflite):
-#    Preserved in folder as a secondary/fallback model if YOLO model is absent.
+# 3. Car Parts Segmentation Model (parts_segmentation.pt):
+#    Performs instance segmentation on 15 distinct car parts (bumper, hood, door, etc.).
 # ════════════════════════════════════════════════════════════════════════════════
 
 import os
@@ -51,54 +51,63 @@ def startup_event():
 
 CLASSES = ["crack", "dent", "glass_shatter", "lamp_broken", "scratch", "tire_flat"]
 
+NORMALIZE_DAMAGE_TYPE = {
+    "shattered_glass": "glass_shatter",
+    "glass_shatter": "glass_shatter",
+    "broken_lamp": "lamp_broken",
+    "lamp_broken": "lamp_broken",
+    "flat_tire": "tire_flat",
+    "tire_flat": "tire_flat",
+    "dent": "dent",
+    "scratch": "scratch",
+    "crack": "crack",
+}
 
-def evaluate_class_severity(clean_name: str, conf: float, area_ratio: float) -> tuple[str, int]:
+
+def evaluate_class_severity(clean_name: str, conf: float, area_ratio: float, part_ratio: float = 0.0) -> tuple[str, int]:
     """
     Evaluates dynamic severity level (1=minor, 2=moderate, 3=severe) for ALL 6 damage classes 
-    based on Bounding Box Area Ratio (R_area) and Confidence Percentage (Conf).
+    based on Bounding Box Area Ratio (relative to full image AND relative to the vehicle part) and Confidence.
     """
     cls = clean_name.lower().replace(" ", "_")
+    effective_ratio = max(area_ratio, part_ratio * 0.6)
 
-    # 1. Scratches & Dents (Base: minor)
+    # 1. Scratches & Dents
     if cls in ["scratch", "dent"]:
-        if area_ratio >= 0.40 and conf >= 0.45:
+        if effective_ratio >= 0.25 or conf >= 0.70:
             return "severe", 3
-        elif area_ratio >= 0.18 and conf >= 0.35:
+        elif effective_ratio >= 0.08 or conf >= 0.35:
             return "moderate", 2
         else:
             return "minor", 1
 
     # 2. Broken Lamps & Flat Tires (Base: moderate)
     elif cls in ["lamp_broken", "broken_lamp", "tire_flat", "flat_tire"]:
-        if area_ratio >= 0.25 and conf >= 0.40:
+        if effective_ratio >= 0.15 or conf >= 0.50:
             return "severe", 3
-        elif area_ratio < 0.05 and conf < 0.35:
+        elif effective_ratio < 0.03 and conf < 0.30:
             return "minor", 1
         else:
             return "moderate", 2
 
     # 3. Cracks (Base: severe)
     elif cls in ["crack"]:
-        if area_ratio >= 0.15 or conf >= 0.50:
+        if effective_ratio >= 0.10 or conf >= 0.45:
             return "severe", 3
-        elif area_ratio < 0.08 and conf < 0.45:
-            return "moderate", 2
         else:
-            return "severe", 3
+            return "moderate", 2
 
     # 4. Glass Shatter (Base: severe)
     elif cls in ["glass_shatter", "shattered_glass"]:
-        if area_ratio >= 0.20 or conf >= 0.50:
+        if effective_ratio >= 0.10 or conf >= 0.45:
             return "severe", 3
-        elif area_ratio < 0.06 and conf < 0.40:
-            return "moderate", 2
         else:
-            return "severe", 3
+            return "moderate", 2
 
-    # Fallback for unexpected classes: dynamic scaling based on area and confidence
-    if area_ratio >= 0.35 or conf >= 0.70:
+    # Fallback for unexpected classes
+    if effective_ratio >= 0.20 or conf >= 0.65:
         return "severe", 3
-    elif area_ratio >= 0.15 or conf >= 0.40:
+    elif effective_ratio >= 0.08 or conf >= 0.35:
         return "moderate", 2
     else:
         return "minor", 1
@@ -137,36 +146,129 @@ NON_CAR_KEYWORDS = [
     "sofa", "couch", "pillow", "quilt", "toilet", "microwave", "toaster", "laptop", "cellular_telephone"
 ]
 
-# 1. Load Primary YOLO damage detection model
+# 1. Load Primary YOLO damage detection model (trained.pt)
 yolo_model = None
 yolo_model_path = None
 
 if HAS_ULTRALYTICS:
-    for candidate in ["trained.pt", "best (1).pt", "best.pt"]:
-        path = os.path.join(os.path.dirname(__file__), candidate)
-        if os.path.exists(path) and os.path.getsize(path) > 100000: # Ignore LFS pointer text files (< 100KB)
-            try:
-                yolo_model = YOLO(path)
-                yolo_model_path = path
-                print(f"[DamageService] Primary YOLO damage model loaded successfully from {candidate}.")
-                break
-            except Exception as e:
-                print(f"Error loading YOLO model from {candidate}: {e}")
+    path = os.path.join(os.path.dirname(__file__), "trained.pt")
+    if os.path.exists(path) and os.path.getsize(path) > 100000:  # Ignore LFS pointer text files (< 100KB)
+        try:
+            yolo_model = YOLO(path)
+            yolo_model_path = path
+            print("[DamageService] Primary YOLO damage model loaded successfully from trained.pt.")
+        except Exception as e:
+            print(f"Error loading YOLO model from trained.pt: {e}")
 
-# 2. Load Secondary TFLite damage classifier (cardd_model.tflite) as fallback/standby
+# 1b. Load YOLO Car Parts Segmentation Model (Layer 2)
+parts_model = None
+parts_model_path = None
+
+if HAS_ULTRALYTICS:
+    p_path = os.path.join(os.path.dirname(__file__), "parts_segmentation.pt")
+    if os.path.exists(p_path) and os.path.getsize(p_path) > 100000:
+        try:
+            parts_model = YOLO(p_path)
+            parts_model_path = p_path
+            print(f"[DamageService] Car parts YOLO segmentation model loaded successfully from parts_segmentation.pt.")
+        except Exception as e:
+            print(f"Error loading car parts model: {e}")
+
+# 33-class mapping from parts_segmentation.pt to ResQDrive PartTag enum and UI labels
+PART_CLASS_MAPPING = {
+    "front-bumper": ("front_bumper", "Front Bumper"),
+    "back-bumper": ("rear_bumper", "Rear Bumper"),
+    "hood": ("bonnet", "Bonnet / Hood"),
+    "grille": ("front_bumper", "Front Grille / Bumper"),
+    "trunk": ("rear_bumper", "Rear Bumper / Trunk"),
+    "left_front-door": ("front_door", "Front Left Door"),
+    "right_front-door": ("front_door", "Front Right Door"),
+    "left_back-door": ("rear_door", "Rear Left Door"),
+    "right_back-door": ("rear_door", "Rear Right Door"),
+    "left_headlight": ("headlight", "Left Headlight"),
+    "right_headlight": ("headlight", "Right Headlight"),
+    "left_tail-light": ("taillight", "Left Taillight"),
+    "right_tail-light": ("taillight", "Right Taillight"),
+    "left_mirror": ("left_mirror", "Left Side Mirror"),
+    "right_mirror": ("right_mirror", "Right Side Mirror"),
+    "windshield": ("windshield", "Windshield"),
+    "back-windshield": ("windshield", "Rear Windshield"),
+    "left_front-window": ("windshield", "Left Front Window"),
+    "right_front-window": ("windshield", "Right Front Window"),
+    "left_back-window": ("windshield", "Left Rear Window"),
+    "right_back-window": ("windshield", "Right Rear Window"),
+    "left_fender": ("front_fender", "Left Front Fender"),
+    "right_fender": ("front_fender", "Right Front Fender"),
+    "left_quarter-panel": ("rear_quarter_panel", "Left Quarter Panel"),
+    "right_quarter-panel": ("rear_quarter_panel", "Right Quarter Panel"),
+    "left_rocker-panel": ("rear_quarter_panel", "Left Rocker Panel"),
+    "right_rocker-panel": ("rear_quarter_panel", "Right Rocker Panel"),
+    "roof": ("roof", "Roof Panel"),
+    "left_front-wheel": ("tire", "Front Left Wheel / Tire"),
+    "right_front-wheel": ("tire", "Front Right Wheel / Tire"),
+    "left_back-wheel": ("tire", "Rear Left Wheel / Tire"),
+    "right_back-wheel": ("tire", "Rear Right Wheel / Tire"),
+    "license-plate": ("front_bumper", "Front Bumper / Plate"),
+}
+
+
+def find_overlapping_part(damage_box: list, part_detections: list) -> tuple[str, str]:
+    """
+    Computes spatial intersection between a damage bounding box and all detected car parts.
+    Uses composite score of damage coverage ratio, IoU, and center-point containment.
+    Returns: (part_tag, part_label)
+    """
+    if not part_detections:
+        return "other", "Vehicle Body"
+
+    dx1, dy1, dx2, dy2 = damage_box
+    d_area = max(1.0, (dx2 - dx1) * (dy2 - dy1))
+    dcx = (dx1 + dx2) / 2.0
+    dcy = (dy1 + dy2) / 2.0
+
+    best_part = None
+    best_score = -1.0
+
+    for part in part_detections:
+        px1, py1, px2, py2 = part["box"]
+        p_area = max(1.0, (px2 - px1) * (py2 - py1))
+
+        ix1 = max(dx1, px1)
+        iy1 = max(dy1, py1)
+        ix2 = min(dx2, px2)
+        iy2 = min(dy2, py2)
+
+        iw = max(0.0, ix2 - ix1)
+        ih = max(0.0, iy2 - iy1)
+        intersection = iw * ih
+
+        # Damage coverage ratio (how much of the damage is inside the part box)
+        coverage = intersection / d_area
+        # Intersection over Union
+        union = d_area + p_area - intersection
+        iou = intersection / max(1.0, union)
+        # Center inside
+        center_inside = (px1 <= dcx <= px2) and (py1 <= dcy <= py2)
+
+        score = (coverage * 0.5) + (iou * 0.3) + (0.3 if center_inside else 0.0) + (part["confidence"] * 0.1)
+
+        if score > best_score:
+            best_score = score
+            best_part = part
+
+    if best_part and best_score >= 0.05:
+        return best_part["part_tag"], best_part["label"]
+    elif part_detections:
+        highest = max(part_detections, key=lambda p: p["confidence"])
+        return highest["part_tag"], highest["label"]
+
+    return "other", "Vehicle Body"
+
+
+# 2. Standby TFLite damage classifier (Removed - superseded by YOLO trained.pt)
 interpreter = None
 input_details = None
 output_details = None
-try:
-    tflite_path = os.path.join(os.path.dirname(__file__), "cardd_model.tflite")
-    if os.path.exists(tflite_path) and tflite is not None:
-        interpreter = tflite.Interpreter(model_path=tflite_path)
-        interpreter.allocate_tensors()
-        input_details = interpreter.get_input_details()
-        output_details = interpreter.get_output_details()
-        print(f"[DamageService] Standby TFLite damage model loaded successfully from cardd_model.tflite.")
-except Exception as e:
-    print(f"Error loading standby TFLite damage model: {e}")
 
 # 3. Load MobileNetV2 ImageNet Car-Verification Gate at startup
 verification_model = None
@@ -229,20 +331,20 @@ def is_likely_a_car(img: Image.Image) -> tuple[bool, bool]:
 
 @app.get("/health")
 def health():
-    active_model = "yolo_pt" if yolo_model is not None else ("cardd_tflite" if interpreter is not None else "none")
+    active_model = "yolo_pt" if yolo_model is not None else "none"
     return {
         "status": "ok",
         "active_damage_model": active_model,
         "yolo_model_loaded": yolo_model is not None,
-        "tflite_model_loaded": interpreter is not None,
+        "parts_model_loaded": parts_model is not None,
         "car_verification_gate_loaded": verification_model is not None,
     }
 
 
 @app.post("/predict")
 async def predict(file: UploadFile = File(...)):
-    if yolo_model is None and interpreter is None:
-        raise HTTPException(status_code=500, detail="No damage assessment model is loaded on server.")
+    if yolo_model is None:
+        raise HTTPException(status_code=500, detail="No damage assessment model (trained.pt) is loaded on server.")
 
     if not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="File must be an image.")
@@ -253,7 +355,7 @@ async def predict(file: UploadFile = File(...)):
         image_bytes = await file.read()
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
 
-        # 1. Car-Verification Gate Check
+        # 1. Car-Verification Gate Check (Layer 1)
         is_car_confirmed, is_definitely_non_car = is_likely_a_car(img)
 
         if is_definitely_non_car:
@@ -262,9 +364,36 @@ async def predict(file: UploadFile = File(...)):
                 detail="This doesn't appear to be a photo of a vehicle. Please upload a clear photo of the damaged vehicle or damaged car part."
             )
 
-        # 2. Run Primary YOLO Inference if available
+        # 2. Car Parts Detection / Segmentation (Layer 2)
+        detected_parts = []
+        if parts_model is not None:
+            try:
+                parts_results = parts_model.predict(img, conf=0.15, verbose=False)
+                p_boxes = parts_results[0].boxes
+                if len(p_boxes) > 0:
+                    for pb in p_boxes:
+                        p_cls_id = int(pb.cls[0].item())
+                        p_name = parts_model.names[p_cls_id]
+                        p_conf = float(pb.conf[0].item())
+                        p_xyxy = pb.xyxy[0].tolist()
+
+                        p_tag, p_label = PART_CLASS_MAPPING.get(p_name, ("other", p_name.replace("-", " ").title()))
+                        detected_parts.append({
+                            "raw_name": p_name,
+                            "part_tag": p_tag,
+                            "label": p_label,
+                            "confidence": round(p_conf, 4),
+                            "box": [round(c, 2) for c in p_xyxy],
+                        })
+                    # If vehicle parts are identified with good confidence, confirm vehicle presence
+                    if any(p["confidence"] >= 0.20 for p in detected_parts):
+                        is_car_confirmed = True
+            except Exception as pe:
+                print(f"[DamageService] Car parts detection warning: {pe}")
+
+        # 3. Primary YOLO Damage Detection (Layer 3 — Multi-Part Assessment)
         if yolo_model is not None:
-            results = yolo_model.predict(img, verbose=False)
+            results = yolo_model.predict(img, conf=0.15, verbose=False)
             boxes = results[0].boxes
 
             img_w, img_h = img.width, img.height
@@ -272,10 +401,7 @@ async def predict(file: UploadFile = File(...)):
 
             detections = []
             all_scores = {cls: 0.0 for cls in ["dent", "scratch", "crack", "glass shatter", "lamp broken", "tire flat"]}
-
-            best_damage_type = "dent"
-            best_confidence = 0.0
-            highest_sev_level = 1
+            damaged_parts_by_tag = {}
 
             if len(boxes) > 0:
                 for box in boxes:
@@ -284,8 +410,9 @@ async def predict(file: UploadFile = File(...)):
                     conf = float(box.conf[0].item())
                     xyxy = box.xyxy[0].tolist()  # [x1, y1, x2, y2]
 
-                    clean_name = cls_name.replace(" ", "_")
-                    all_scores[cls_name] = max(all_scores.get(cls_name, 0.0), round(conf, 4))
+                    raw_clean = cls_name.replace(" ", "_")
+                    clean_name = NORMALIZE_DAMAGE_TYPE.get(raw_clean, raw_clean)
+                    all_scores[clean_name] = max(all_scores.get(clean_name, 0.0), round(conf, 4))
 
                     # Calculate Bounding Box Area Ratio (Damage Area vs Full Image Area)
                     box_w = max(0, xyxy[2] - xyxy[0])
@@ -293,32 +420,110 @@ async def predict(file: UploadFile = File(...)):
                     box_area = box_w * box_h
                     area_ratio = round(box_area / img_area, 4)
 
-                    # Dynamic Area Ratio & Confidence Percentage Evaluation for ALL 6 classes
-                    det_sev, sev_level = evaluate_class_severity(clean_name, conf, area_ratio)
+                    # Determine overlapping car part for this damage box
+                    best_part = None
+                    best_overlap = 0.0
+                    for part in detected_parts:
+                        px1, py1, px2, py2 = part["box"]
+                        dx1, dy1, dx2, dy2 = xyxy
+                        ix1, iy1, ix2, iy2 = max(dx1, px1), max(dy1, py1), min(dx2, px2), min(dy2, py2)
+                        iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+                        intersection = iw * ih
+                        d_area = max(1.0, (dx2 - dx1) * (dy2 - dy1))
+                        coverage = intersection / d_area
+                        if coverage > best_overlap:
+                            best_overlap = coverage
+                            best_part = part
 
-                    detections.append({
-                        "class": clean_name,
-                        "confidence": round(conf, 4),
-                        "area_ratio": area_ratio,
-                        "severity": det_sev,
-                        "box": [round(c, 2) for c in xyxy],
-                    })
+                    # Filter out background false positives (e.g. graffiti on walls, building windows)
+                    matched_tag = best_part["part_tag"] if (best_part and best_overlap >= 0.10) else "other"
+                    matched_label = best_part["label"] if (best_part and best_overlap >= 0.10) else "Other"
 
-                    if sev_level > highest_sev_level:
-                        highest_sev_level = sev_level
+                    part_ratio = 0.0
+                    if best_part:
+                        px1, py1, px2, py2 = best_part["box"]
+                        p_area = max(1.0, (px2 - px1) * (py2 - py1))
+                        part_ratio = min(1.0, box_area / p_area)
 
-                    if conf > best_confidence:
-                        best_confidence = conf
-                        best_damage_type = clean_name
+                    # Dynamic Area Ratio & Confidence Percentage Evaluation
+                    det_sev, sev_level = evaluate_class_severity(clean_name, conf, area_ratio, part_ratio)
 
-                # 4. Multi-detection cumulative area boost:
-                # If combined confidence-weighted damage area across all detections >= 0.35, escalate overall severity tier
-                total_weighted_area = sum(d["confidence"] * d["area_ratio"] for d in detections)
-                if total_weighted_area >= 0.35 and highest_sev_level < 3:
-                    highest_sev_level += 1
+                    if matched_tag != "other":
+                        detections.append({
+                            "class": clean_name,
+                            "confidence": round(conf, 4),
+                            "area_ratio": area_ratio,
+                            "severity": det_sev,
+                            "box": [round(c, 2) for c in xyxy],
+                            "part_tag": matched_tag,
+                            "part_label": matched_label,
+                        })
 
-                best_severity = "minor" if highest_sev_level == 1 else ("moderate" if highest_sev_level == 2 else "severe")
-            else:
+                        if matched_tag not in damaged_parts_by_tag or conf > damaged_parts_by_tag[matched_tag]["confidence"]:
+                            damaged_parts_by_tag[matched_tag] = {
+                                "part_tag": matched_tag,
+                                "part_label": matched_label,
+                                "damage_type": clean_name,
+                                "confidence": round(conf, 4),
+                                "severity": det_sev,
+                                "box": [round(c, 2) for c in xyxy],
+                            }
+
+            # Pass 2: Fast targeted part-level inspection for candidate panels
+            # (Recovers damages on panels that were downsampled during full-canvas inference)
+            key_panel_tags = {
+                "front_bumper", "rear_bumper", "bonnet", "front_door",
+                "rear_door", "front_fender", "rear_quarter_panel",
+                "headlight", "taillight", "windshield"
+            }
+            inspected_tags = set()
+            candidate_parts = [
+                p for p in detected_parts 
+                if p["part_tag"] in key_panel_tags and p["part_tag"] not in damaged_parts_by_tag
+            ]
+            candidate_parts.sort(key=lambda p: p["confidence"], reverse=True)
+
+            for part in candidate_parts:
+                tag = part["part_tag"]
+                if tag in inspected_tags or tag in damaged_parts_by_tag:
+                    continue
+                inspected_tags.add(tag)
+                if len(inspected_tags) > 4:
+                    break
+
+                p_box = [int(c) for c in part["box"]]
+                crop_box = (max(0, p_box[0] - 10), max(0, p_box[1] - 10), min(img_w, p_box[2] + 10), min(img_h, p_box[3] + 10))
+                crop = img.crop(crop_box)
+                if crop.width > 25 and crop.height > 25:
+                    try:
+                        crop_res = yolo_model.predict(crop, conf=0.18, verbose=False)
+                        if len(crop_res[0].boxes) > 0:
+                            best_cb = max(crop_res[0].boxes, key=lambda b: float(b.conf[0].item()))
+                            raw_name = yolo_model.names[int(best_cb.cls[0].item())].replace(" ", "_")
+                            c_cls = NORMALIZE_DAMAGE_TYPE.get(raw_name, raw_name)
+                            c_conf = float(best_cb.conf[0].item())
+                            c_sev = "severe" if c_conf >= 0.65 else ("moderate" if c_conf >= 0.35 else "minor")
+
+                            damaged_parts_by_tag[tag] = {
+                                "part_tag": tag,
+                                "part_label": part["label"],
+                                "damage_type": c_cls,
+                                "confidence": round(c_conf, 4),
+                                "severity": c_sev,
+                                "box": [round(c, 2) for c in part["box"]],
+                            }
+                            all_scores[c_cls] = max(all_scores.get(c_cls, 0.0), round(c_conf, 4))
+                    except Exception:
+                        pass
+
+            damaged_parts_list = list(damaged_parts_by_tag.values())
+            # Sort by severity (severe > moderate > minor), then confidence
+            damaged_parts_list.sort(
+                key=lambda x: (3 if x["severity"] == "severe" else (2 if x["severity"] == "moderate" else 1), x["confidence"]),
+                reverse=True
+            )
+
+            if not damaged_parts_list:
                 if not is_car_confirmed:
                     raise HTTPException(
                         status_code=400,
@@ -327,6 +532,15 @@ async def predict(file: UploadFile = File(...)):
                 best_confidence = 0.20
                 best_damage_type = "dent"
                 best_severity = "minor"
+                primary_part_tag = "other"
+                primary_part_label = "Vehicle Body"
+            else:
+                top_part = damaged_parts_list[0]
+                primary_part_tag = top_part["part_tag"]
+                primary_part_label = top_part["part_label"]
+                best_damage_type = top_part["damage_type"]
+                best_confidence = top_part["confidence"]
+                best_severity = top_part["severity"]
 
             low_confidence_warning = True if best_confidence < 0.30 else False
             inference_time_ms = int((time.time() - start_time) * 1000)
@@ -335,6 +549,11 @@ async def predict(file: UploadFile = File(...)):
                 "damage_type": best_damage_type,
                 "confidence": round(best_confidence, 4),
                 "severity": best_severity,
+                "detected_part": primary_part_tag,
+                "detected_part_label": primary_part_label,
+                "damaged_parts": damaged_parts_list,
+                "total_damaged_parts_count": len(damaged_parts_list),
+                "detected_parts": detected_parts,
                 "inference_time_ms": inference_time_ms,
                 "all_scores": all_scores,
                 "low_confidence_warning": low_confidence_warning,
@@ -342,46 +561,11 @@ async def predict(file: UploadFile = File(...)):
                 "model_used": "yolo_pt",
             }
 
-        # 3. Fallback TFLite Classifier Inference if YOLO is unavailable
-        img_resized = img.resize((224, 224))
-        img_array = np.array(img_resized, dtype=np.float32) / 255.0
-        img_array = np.expand_dims(img_array, axis=0)
-
-        interpreter.set_tensor(input_details[0]['index'], img_array)
-        interpreter.invoke()
-        output = interpreter.get_tensor(output_details[0]['index'])[0]
-
-        predicted_idx = int(np.argmax(output))
-        damage_type = CLASSES[predicted_idx]
-        confidence = float(output[predicted_idx])
-
-        if not is_car_confirmed and confidence < 0.25:
-            raise HTTPException(
-                status_code=400,
-                detail="This doesn't appear to be a photo of a vehicle or vehicle damage. Please upload a clear photo of the damaged vehicle."
-            )
-
-        # Discarded static baseline mapping:
-        # Dynamic severity based on confidence and prediction prominence
-        if confidence >= 0.75:
-            severity = "severe"
-        elif confidence >= 0.45:
-            severity = "moderate"
-        else:
-            severity = "minor"
-        low_confidence_warning = True if confidence < 0.30 else False
-        inference_time_ms = int((time.time() - start_time) * 1000)
-
-        return {
-            "damage_type": damage_type,
-            "confidence": round(confidence, 4),
-            "severity": severity,
-            "inference_time_ms": inference_time_ms,
-            "all_scores": {CLASSES[i]: round(float(output[i]), 4) for i in range(len(CLASSES))},
-            "low_confidence_warning": low_confidence_warning,
-            "detections": [],
-            "model_used": "cardd_tflite",
-        }
+        # If YOLO did not produce an outcome
+        raise HTTPException(
+            status_code=500,
+            detail="YOLO damage assessment model is not available or failed to produce inferences."
+        )
 
     except HTTPException as he:
         raise he

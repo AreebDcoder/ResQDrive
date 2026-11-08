@@ -3,6 +3,7 @@
 // ════════════════════════════════════════════════════════════════════════════════
 
 import { ML_CONFIG } from '../config/mlConfig';
+import { isDemoModeActive } from '../config/transientConfig';
 
 export interface RawSensorSample {
   ax: number;
@@ -147,7 +148,8 @@ export function extractImpactFeatures(
   // synthesize realistic pre-impact cruising velocity and speed-drop derived from kinetic g-force
   // so Model 2 can evaluate realistic severity levels (Severe / Moderate / Minor) during presentations:
   const hasRealSpeed = validSpeeds.some(sp => sp > 2.0);
-  if (!hasRealSpeed && ML_CONFIG.SEVERITY_DEMO_MODE) {
+  const isDemo = Boolean(ML_CONFIG.SEVERITY_DEMO_MODE) || isDemoModeActive();
+  if (!hasRealSpeed && isDemo) {
     const simSpeed = accelStats.peak >= 4.0 ? 65.0 : (accelStats.peak >= 3.0 ? 42.0 : 25.0);
     validSpeeds = [simSpeed, 0.0];
   }
@@ -185,8 +187,9 @@ export function extractImpactFeatures(
   };
 
   // 5. Compute Duration and Audio boolean for Model 2 (Severity)
-  // Ensure duration is finite, non-negative, and sensible
-  const safeDurationMs = Math.max(10.0, Math.min(5000.0, isFinite(durationMs) ? durationMs : 100.0));
+  const safeDurationMs = (!hasRealSpeed && isDemo)
+    ? (accelStats.peak >= 3.0 ? 120.0 : 60.0)
+    : Math.max(10.0, Math.min(5000.0, isFinite(durationMs) ? durationMs : 100.0));
 
   // Audio thresholding rule: >= 0.40 => 1 (true), < 0.40 => 0 (false)
   const safeAudioConf = isFinite(audioConfidence) ? audioConfidence : 0.0;

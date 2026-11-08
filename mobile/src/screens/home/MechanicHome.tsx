@@ -4,6 +4,7 @@ import { useSelector, useDispatch } from 'react-redux';
 import { Ionicons } from '@expo/vector-icons';
 import { RootState } from '../../store/store';
 import { logoutAction } from '../../store/slices/authSlice';
+import { deleteItemAsync } from '../../utils/secureStorage';
 import type { AppNavigation } from '../../navigation/types';
 import { colors, darkColors, tints, spacing, radius, typography } from '../../theme/tokens';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -147,7 +148,17 @@ export default function MechanicHome({ navigation }: { navigation: AppNavigation
         )}
 
         {/* Logout */}
-        <TouchableOpacity style={styles.logoutBtn} onPress={() => dispatch(logoutAction())} accessibilityRole="button" accessibilityLabel="Logout">
+        <TouchableOpacity
+          style={styles.logoutBtn}
+          onPress={async () => {
+            await deleteItemAsync('accessToken');
+            await deleteItemAsync('refreshToken');
+            await deleteItemAsync('userProfile');
+            dispatch(logoutAction());
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Logout"
+        >
           <Ionicons name="log-out-outline" size={20} color={colors.danger[500]} style={{ marginRight: spacing.sm }} />
           <Text style={styles.logoutText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Logout</Text>
         </TouchableOpacity>

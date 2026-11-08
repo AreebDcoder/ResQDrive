@@ -20,15 +20,25 @@ import { ThemeProvider } from './src/theme/ThemeProvider';
 import { useTheme } from './src/theme/useTheme';
 import { ToastProvider } from './src/components/ui/Toast';
 
+import { notificationsApi } from './src/store/api/notificationsApi';
+
 // Configure how notifications appear when the app is in the foreground
 Notifications.setNotificationHandler({
-  handleNotification: async () => ({
-    shouldShowAlert: true,
-    shouldShowBanner: true,
-    shouldShowList: true,
-    shouldPlaySound: true,
-    shouldSetBadge: true,
-  }),
+  handleNotification: async (notification) => {
+    const isDrivingMode =
+      notification.request.identifier === 'driving-mode-persistent-alert' ||
+      notification.request.content.data?.type === 'driving-mode' ||
+      notification.request.content.title?.toLowerCase().includes('driving mode');
+
+    return {
+      // Don't show disruptive heads-up banner for persistent background driving mode:
+      shouldShowAlert: !isDrivingMode,
+      shouldShowBanner: !isDrivingMode,
+      shouldShowList: true, // Keep it visible in the notification drawer
+      shouldPlaySound: !isDrivingMode,
+      shouldSetBadge: false,
+    };
+  },
 });
 
 // Create Android notification channel (required for Android 8+)
@@ -70,9 +80,14 @@ function FCMNotificationTracker() {
 
 // Root-level component that manages persistent Driving Mode notification across all screens
 function DrivingModeNotificationTracker() {
-  const drivingModeEnabled = useSelector(
+  const isAuthenticated = useSelector((state: RootState) => state.auth.isAuthenticated);
+  const { data: preferences } = notificationsApi.useGetPreferencesQuery(undefined, {
+    skip: !isAuthenticated,
+  });
+  const legacyDrivingMode = useSelector(
     (state: RootState) => state.notifications.preferences?.drivingModeEnabled
   );
+  const drivingModeEnabled = preferences?.drivingModeEnabled ?? legacyDrivingMode;
 
   useEffect(() => {
     if (drivingModeEnabled) {

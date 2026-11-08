@@ -25,13 +25,10 @@ import EmergencyContactsScreen from '../screens/EmergencyContactsScreen';
 import AddEditContactScreen from '../screens/AddEditContactScreen';
 import NotificationPreferencesScreen from '../screens/NotificationPreferencesScreen';
 import NotificationHistoryScreen from '../screens/NotificationHistoryScreen';
-import CrashSoundDemoScreen from '../screens/CrashSoundDemoScreen';
-import VoiceCommandDemoScreen from '../screens/VoiceCommandDemoScreen';
 import DamageAssessmentScreen from '../screens/DamageAssessmentScreen';
 import RepairCostScreen from '../screens/RepairCostScreen';
 import CountdownScreen from '../screens/CountdownScreen';
 import BleSensorDemoScreen from '../screens/BleSensorDemoScreen';
-import SeverityDemoScreen from '../screens/SeverityDemoScreen';
 
 // Home screens (role-aware)
 import DriverNavigator from '../screens/home/DriverNavigator';
@@ -76,16 +73,16 @@ export default function AppStack({ role }: { role: string }) {
       }}
     >
       <Stack.Screen name="Home" component={getHomeComponent()} options={{ headerShown: false }} />
-      <Stack.Screen name="Profile" component={ProfileScreen} options={{ title: 'My Profile' }} />
+      <Stack.Screen name="Profile" component={ProfileScreen} options={{ headerShown: false }} />
       <Stack.Screen name="Hospitals" component={HospitalsScreen} options={{ headerShown: false }} />
       <Stack.Screen name="Workshops" component={WorkshopsScreen} options={{ headerShown: false }} />
-      <Stack.Screen name="IncidentsList" component={IncidentsListScreen} options={{ title: 'Incident History' }} />
+      <Stack.Screen name="IncidentsList" component={IncidentsListScreen} options={{ headerShown: false }} />
       <Stack.Screen name="IncidentDetail" component={IncidentDetailScreen} options={{ title: 'Incident Detail' }} />
       <Stack.Screen name="CreateIncident" component={CreateIncidentScreen} options={({ route }: any) => ({ title: route.params?.mode === 'edit' ? 'Edit Incident' : 'New Incident', presentation: 'modal' as any })} />
       <Stack.Screen name="AdminDashboard" component={AdminDashboardScreen} options={{ title: 'Admin Dashboard' }} />
       <Stack.Screen name="AdminEmergencyNumbers" component={AdminEmergencyNumbersScreen} options={{ title: 'Regional Emergency Numbers' }} />
       <Stack.Screen name="LocationSharing" component={LocationSharingScreen} options={{ title: 'Live Location' }} />
-      <Stack.Screen name="EmergencyNotification" component={EmergencyNotificationScreen} options={{ title: 'Emergency Alert' }} />
+      <Stack.Screen name="EmergencyNotification" component={EmergencyNotificationScreen} options={{ headerShown: false }} />
       <Stack.Screen name="SOS" component={SOSScreen} options={{ headerShown: false, presentation: 'modal' }} />
       <Stack.Screen name="MyVehicles" component={MyVehiclesScreen} options={{ title: 'My Vehicles' }} />
       <Stack.Screen name="AddEditVehicle" component={AddEditVehicleScreen} options={{ title: 'Vehicle Details', presentation: 'modal' }} />
@@ -94,13 +91,10 @@ export default function AppStack({ role }: { role: string }) {
       <Stack.Screen name="AddEditContact" component={AddEditContactScreen} options={{ title: 'Contact Details', presentation: 'modal' }} />
       <Stack.Screen name="NotificationPreferences" component={NotificationPreferencesScreen} options={{ title: 'Preferences' }} />
       <Stack.Screen name="NotificationHistory" component={NotificationHistoryScreen} options={{ title: 'Notifications' }} />
-      <Stack.Screen name="CrashSoundDemo" component={CrashSoundDemoScreen} options={{ title: 'Sound Detection' }} />
-      <Stack.Screen name="VoiceCommandDemo" component={VoiceCommandDemoScreen} options={{ title: 'Voice Commands' }} />
-      <Stack.Screen name="DamageAssessment" component={DamageAssessmentScreen} options={{ title: 'Damage Assessment' }} />
+      <Stack.Screen name="DamageAssessment" component={DamageAssessmentScreen} options={{ headerShown: false }} />
       <Stack.Screen name="RepairCost" component={RepairCostScreen} options={{ headerShown: false }} />
       <Stack.Screen name="Countdown" component={CountdownScreen} options={{ headerShown: false, gestureEnabled: false, presentation: 'modal' }} />
       <Stack.Screen name="BleSensorDemo" component={BleSensorDemoScreen} options={{ title: 'BLE Sensor Diagnostics' }} />
-      <Stack.Screen name="SeverityDemo" component={SeverityDemoScreen} options={{ title: 'FYP Severity Demo' }} />
     </Stack.Navigator>
   );
 }

@@ -7,6 +7,8 @@ import { classifyMotionSeverity } from '../config/motionSeverityConfig';
 import { classifyCrashSeverityMl } from './crashSeverityMlService';
 import { CrashSoundDetectionService } from './crashSoundDetectionService';
 import { RawSensorSample } from './impactFeatureExtractor';
+import { ML_CONFIG } from '../config/mlConfig';
+import { isDemoModeActive } from '../config/transientConfig';
 
 export class PhoneSensorFallbackService implements SensorFusionService {
   private callbacks: ((reading: SensorReading) => void)[] = [];
@@ -34,8 +36,13 @@ export class PhoneSensorFallbackService implements SensorFusionService {
   private lastAccelG = 1.0;
   private lastAccelTimestamp = Date.now();
 
-  onSensorEvent(callback: (reading: SensorReading) => void): void {
-    this.callbacks.push(callback);
+  onSensorEvent(callback: (reading: SensorReading) => void): (() => void) {
+    if (!this.callbacks.includes(callback)) {
+      this.callbacks.push(callback);
+    }
+    return () => {
+      this.callbacks = this.callbacks.filter((cb) => cb !== callback);
+    };
   }
 
   /**
@@ -215,19 +222,54 @@ export class PhoneSensorFallbackService implements SensorFusionService {
     const soundRms = CrashSoundDetectionService.getCurrentRms();
     const durationMs = 200; // 200ms tick sampling interval
 
-    // 6. On-Device Random Forest ML Model Classification (91.12% Accuracy)
+    // 6. Physical Motion Severity (Preserves presentation hand-shake demo capability)
+    const motionSeverity = classifyMotionSeverity(accelG, gyroDegPerSec);
+
+    // 7. On-Device Random Forest ML Model Classification (91.12% Accuracy)
     // Features: ['a_peak', 'delta_v', 'jerk', 'gyro_peak', 'sound_rms', 'duration_ms']
-    const mlResult = classifyCrashSeverityMl({
+    const isDemo = Boolean(ML_CONFIG.SEVERITY_DEMO_MODE) || isDemoModeActive();
+
+    let mlInputFeatures = {
       a_peak: accelG,
       delta_v: gpsSpeedDropKmh,
       jerk,
       gyro_peak: gyroDegPerSec,
       sound_rms: soundRms,
       duration_ms: durationMs,
-    });
+    };
 
-    // 7. Physical Motion Severity (Preserves presentation hand-shake demo capability)
-    const motionSeverity = classifyMotionSeverity(accelG, gyroDegPerSec);
+    if (isDemo && (motionSeverity !== 'none' || accelG >= 1.25)) {
+      if (accelG >= 4.0 || motionSeverity === 'severe') {
+        mlInputFeatures = {
+          a_peak: Math.max(accelG, 4.2),
+          delta_v: 65.0,
+          jerk: Math.max(jerk, 350),
+          gyro_peak: Math.max(gyroDegPerSec, 180),
+          sound_rms: Math.max(soundRms, 0.70),
+          duration_ms: 120,
+        };
+      } else if (accelG >= 3.0 || motionSeverity === 'moderate') {
+        mlInputFeatures = {
+          a_peak: Math.max(3.0, Math.min(accelG, 3.9)),
+          delta_v: 42.0,
+          jerk: Math.max(jerk, 220),
+          gyro_peak: Math.max(gyroDegPerSec, 130),
+          sound_rms: Math.max(soundRms, 0.45),
+          duration_ms: 120,
+        };
+      } else {
+        mlInputFeatures = {
+          a_peak: Math.min(accelG, 2.9),
+          delta_v: 25.0,
+          jerk: Math.max(jerk, 80),
+          gyro_peak: Math.min(gyroDegPerSec, 50),
+          sound_rms: Math.max(soundRms, 0.25),
+          duration_ms: 60,
+        };
+      }
+    }
+
+    const mlResult = classifyCrashSeverityMl(mlInputFeatures);
 
     const reading: SensorReading = {
       accelG,

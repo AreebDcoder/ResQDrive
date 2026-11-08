@@ -1,12 +1,14 @@
 import React, { useEffect, useCallback, useState } from 'react';
 import {
   View, Text, StyleSheet, FlatList, TouchableOpacity,
-  RefreshControl, SafeAreaView, StatusBar,
+  RefreshControl, StatusBar, Platform,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDispatch } from 'react-redux';
 import { useGetIncidentsQuery, useDeleteIncidentMutation } from '../store/api/incidentsApi';
 import { clearCurrent } from '../store/slices/incidentsSlice';
 import { Ionicons } from '@expo/vector-icons';
+import AppHeader from '../components/AppHeader';
 import { useToast } from '../components/ui/Toast';
 import { Button, ConfirmDialog, FAB, FilterChip, SkeletonList } from '../components/ui';
 import { colors, darkColors, tints } from '../theme/tokens';
@@ -19,7 +21,16 @@ const STATUS_COLORS: Record<string, string> = {
 };
 const SEVERITY_FILTERS = ['ALL', 'MINOR', 'MODERATE', 'SEVERE'];
 
-export default function IncidentsListScreen({ navigation }: { navigation: any }) {
+export default function IncidentsListScreen({
+  navigation,
+  isInline = false,
+  onOpenDrawer,
+}: {
+  navigation: any;
+  isInline?: boolean;
+  onOpenDrawer?: () => void;
+}) {
+  const insets = useSafeAreaInsets();
   const toast = useToast();
   const dispatch = useDispatch<any>();
   // Batch 11: Migrated list query to RTK Query. Delete was migrated in Half 1.
@@ -141,8 +152,17 @@ export default function IncidentsListScreen({ navigation }: { navigation: any })
   }, [navigation, handleDeleteIncident]);
 
   return (
-    <SafeAreaView style={styles.container}>
+    <View style={styles.container}>
       <StatusBar barStyle="light-content" backgroundColor={darkColors.background} />
+
+      {/* ── Unified Top Header ── */}
+      <AppHeader
+        title="Incident Alerts"
+        subtitle="Emergency incident history"
+        navigation={navigation}
+        isInline={isInline}
+        onOpenDrawer={onOpenDrawer}
+      />
 
       {/* Background glow */}
       <View style={styles.bgGlow} />
@@ -244,12 +264,39 @@ export default function IncidentsListScreen({ navigation }: { navigation: any })
         onConfirm={handleConfirmDeleteIncident}
         onCancel={() => { setDeleteDialogVisible(false); setPendingDeleteId(null); }}
       />
-    </SafeAreaView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: darkColors.background },
+  screenHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 20,
+    paddingBottom: 16,
+    backgroundColor: darkColors.surfaceElevated,
+    borderBottomWidth: 1,
+    borderBottomColor: darkColors.border,
+    zIndex: 10,
+  },
+  backBtn: {
+    marginRight: 14,
+    padding: 6,
+    borderRadius: 8,
+    backgroundColor: darkColors.surface,
+  },
+  screenHeaderTitle: {
+    fontSize: 20,
+    fontWeight: '800',
+    color: darkColors.text,
+    letterSpacing: -0.3,
+  },
+  screenHeaderSub: {
+    fontSize: 12,
+    color: darkColors.textTertiary,
+    marginTop: 2,
+  },
   bgGlow: {
     position: 'absolute',
     top: -80,

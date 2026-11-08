@@ -15,8 +15,8 @@ export const registerSchema = z
   .object({
     fullName: z.string().min(2, { message: 'Name must be at least 2 characters long' }),
     email: z.string().email({ message: 'Please enter a valid email address' }),
-    phoneNumber: z.string().regex(/^\+?[1-9]\d{1,14}$/, {
-      message: 'Enter a valid international phone number (e.g. +923001234567)',
+    phoneNumber: z.string().regex(/^(\+?[1-9]\d{1,14}|03\d{9})$/, {
+      message: 'Enter a valid phone number (e.g. +923001234567 or 03001234567)',
     }),
     password: passwordSchema,
     confirmPassword: z.string(),
@@ -113,8 +113,8 @@ export const resetPasswordSchema = z
 
 export const updateProfileSchema = z.object({
   fullName: z.string().min(2, { message: 'Name must be at least 2 characters' }),
-  phoneNumber: z.string().regex(/^\+?[1-9]\d{1,14}$/, {
-    message: 'Enter a valid international phone number',
+  phoneNumber: z.string().regex(/^(\+?[1-9]\d{1,14}|03\d{9})$/, {
+    message: 'Enter a valid phone number (e.g. +923001234567 or 03001234567)',
   }),
   cnicNumber: z.string().regex(/^\d{5}-\d{7}-\d{1}$/, {
     message: 'CNIC must be in standard format (e.g., 42101-1234567-1)',

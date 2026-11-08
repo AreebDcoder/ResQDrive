@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { View, TextInput, Text, StyleSheet, type TextStyle, type ViewStyle } from 'react-native';
+import React, { useState, useRef } from 'react';
+import { View, TextInput, Text, StyleSheet, Pressable, Platform, type TextStyle, type ViewStyle } from 'react-native';
 import { spacing, radius, typography, colors } from '../../theme/tokens';
 import { useTheme } from '../../theme/useTheme';
 import { Ionicons } from '@expo/vector-icons';
@@ -33,7 +33,15 @@ export function Input({
   const { colors: tc } = useTheme();
   const [focused, setFocused] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const inputRef = useRef<TextInput>(null);
   const inputId = label ? label.toLowerCase().replace(/\s+/g, '-') : undefined;
+
+  // On Android, keyboardType='email-address' triggers native Android EditText TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+  // which causes an OS-level bug hiding the caret/cursor (React Native Issue #32782).
+  // Falling back to 'default' on Android keeps the cursor 100% visible and blinking in red while
+  // autoComplete='email' ensures email autofill still works seamlessly.
+  const isEmail = keyboardType === 'email-address';
+  const effectiveKeyboardType = Platform.OS === 'android' && isEmail ? 'default' : keyboardType;
 
   return (
     <View style={styles.wrapper}>
@@ -45,28 +53,43 @@ export function Input({
           {label}
         </Text>
       )}
-      <View style={[
-        styles.inputContainer,
-        {
-          backgroundColor: tc.surface,
-          borderColor: error ? colors.danger[500] : focused ? colors.primary[500] : tc.border,
-        },
-        !editable && styles.disabled,
-        style,
-      ]}>
+      <Pressable
+        onPress={() => {
+          if (editable) {
+            inputRef.current?.focus();
+          }
+        }}
+        style={[
+          styles.inputContainer,
+          {
+            backgroundColor: tc.surface,
+            borderColor: error ? colors.danger[500] : focused ? colors.primary[500] : tc.border,
+          },
+          !editable && styles.disabled,
+          style,
+        ]}
+      >
         {leftIcon && (
           <Ionicons name={leftIcon as any} size={18} color={tc.textTertiary} style={styles.leftIcon} />
         )}
         <TextInput
+          ref={inputRef}
           value={value}
           onChangeText={onChangeText}
           placeholder={placeholder}
           placeholderTextColor={tc.textTertiary}
+          cursorColor={colors.danger[500]}
+          selectionColor={colors.danger[500]}
+          caretHidden={false}
+          underlineColorAndroid="transparent"
+          autoCorrect={false}
           onFocus={() => setFocused(true)}
           onBlur={() => { setFocused(false); onBlur?.(); }}
           secureTextEntry={secureTextEntry && !showPassword}
-          keyboardType={keyboardType}
+          keyboardType={effectiveKeyboardType}
           autoCapitalize={autoCapitalize}
+          autoComplete={isEmail ? 'email' : undefined}
+          textContentType={isEmail ? 'emailAddress' : undefined}
           editable={editable}
           multiline={multiline}
           numberOfLines={multiline ? numberOfLines : 1}
@@ -83,14 +106,12 @@ export function Input({
             label={showPassword ? 'Hide password' : 'Show password'}
           />
         )}
-      </View>
+      </Pressable>
       {hint && !error && <Text style={[styles.hint, { color: tc.textTertiary }]}>{hint}</Text>}
       {error && <Text style={[styles.error, { color: colors.danger[500] }]} accessibilityRole="alert">{error}</Text>}
     </View>
   );
 }
-
-import { Pressable } from 'react-native';
 
 function PressableIcon({ name, size, color, onPress, label }: { name: string; size: number; color: string; onPress: () => void; label: string }) {
   return (
@@ -101,7 +122,7 @@ function PressableIcon({ name, size, color, onPress, label }: { name: string; si
 }
 
 const styles = StyleSheet.create({
-  wrapper: { width: '100%' },
+  wrapper: { width: '100%', marginBottom: spacing.md },
   label: { fontSize: typography.fontSize.sm, fontWeight: typography.fontWeight.medium, marginBottom: spacing.sm },
   inputContainer: {
     flexDirection: 'row',
@@ -111,7 +132,13 @@ const styles = StyleSheet.create({
     minHeight: 48,
     paddingHorizontal: spacing.md,
   },
-  input: { flex: 1, fontSize: typography.fontSize.md, minHeight: 48, paddingVertical: spacing.sm },
+  input: {
+    flex: 1,
+    fontSize: typography.fontSize.md,
+    paddingVertical: 0,
+    includeFontPadding: false,
+    textAlignVertical: 'center',
+  },
   inputWithIcon: { marginLeft: spacing.sm },
   leftIcon: { marginRight: 0 },
   rightIcon: { padding: spacing.xs },

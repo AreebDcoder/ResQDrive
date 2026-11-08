@@ -159,18 +159,19 @@ export function classifyAudioSource(samples: Float32Array): AudioSourceClassific
   const crestFactor = rms > 1e-5 ? maxAmp / rms : 0;
 
   // Direct mic air blow / breath artifact detection:
-  // Blowing air creates slow, turbulent low-frequency membrane displacement:
-  // Must have low ZCR (< 0.08) AND low high-frequency content (< 0.25) AND physical membrane DC displacement (>= 0.05)
+  // Blowing air directly onto the physical microphone capsule causes a massive,
+  // low-frequency, unipolar aerodynamic displacement (extreme DC bias >= 0.08, near-zero ZCR < 0.05).
   const isDirectMicArtifact =
-    (zcr < 0.08 && highFreqRatio < 0.25 && dcRatio >= 0.05) ||
-    (zcr < 0.05 && highFreqRatio < 0.18) ||
-    (dcRatio >= 0.10 && zcr < 0.10);
+    (dcRatio >= 0.08 && zcr < 0.05) ||
+    (zcr < 0.025 && highFreqRatio < 0.15);
 
-  // Compressed loudspeaker playback (e.g. YouTube video test):
-  // Broadcast audio played through phone/laptop speakers has audible zero-crossings and rich frequency spread
+  // Compressed loudspeaker playback (e.g. YouTube video test via laptop/phone speakers):
+  // True acoustic playback of vehicle crash audio through speakers into phone mic
+  // has valid acoustic oscillation (zcr >= 0.04) and minimal DC bias (dcRatio < 0.06).
   const isCompressedPlayback =
     !isDirectMicArtifact &&
-    (zcr >= 0.07 || highFreqRatio >= 0.20);
+    (crestFactor >= 1.6 || zcr >= 0.04) &&
+    dcRatio < 0.06;
 
   return {
     isCompressedPlayback,

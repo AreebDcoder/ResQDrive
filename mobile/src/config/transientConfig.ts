@@ -28,7 +28,11 @@ export const REFRACTORY_PERIOD_MS = 2000;
 import { ML_CONFIG } from './mlConfig';
 
 // FYP Evaluation / Demo Mode Flag (defaults to ML_CONFIG.SEVERITY_DEMO_MODE)
-export let IS_DEMO_MODE = ML_CONFIG.SEVERITY_DEMO_MODE;
+export let IS_DEMO_MODE = Boolean(ML_CONFIG.SEVERITY_DEMO_MODE);
+
+export function isDemoModeActive(): boolean {
+  return Boolean(IS_DEMO_MODE || ML_CONFIG.SEVERITY_DEMO_MODE);
+}
 
 export function setDemoMode(enabled: boolean) {
   IS_DEMO_MODE = enabled;

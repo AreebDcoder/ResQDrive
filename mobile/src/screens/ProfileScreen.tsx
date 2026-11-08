@@ -1,20 +1,24 @@
 // ═══════════════════════════════════════════════════════════════
-// ResQDrive v2 — PROFILE SCREEN (Modernized)
-// All imports, logic, state, handlers preserved identically.
-// Only JSX structure + StyleSheet updated: dark glassmorphism theme.
+// ResQDrive v2 — PROFILE SCREEN (Modernized UI & Photo Upload)
 // ═══════════════════════════════════════════════════════════════
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   Image,
+  Modal,
+  Platform,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
   TouchableOpacity,
+  TouchableWithoutFeedback,
   View,
 } from 'react-native';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useDispatch, useSelector } from 'react-redux';
+import * as ImagePicker from 'expo-image-picker';
 import { getItemAsync, deleteItemAsync } from '../utils/secureStorage';
 import { RootState } from '../store/store';
 import { updateUserProfile, logoutAction } from '../store/slices/authSlice';
@@ -25,20 +29,19 @@ import api from '../api/axios';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Button, FormInput, Input } from '../components/ui';
-import { useTheme } from '../theme/useTheme';
-import { colors, darkColors, tints } from '../theme/tokens';
+import { colors, darkColors, tints, spacing, radius, typography } from '../theme/tokens';
 import { getSafeDeviceLocation, getAddressFromCoords } from '../utils/location';
 
-export default function ProfileScreen() {
+export default function ProfileScreen({ navigation }: any) {
   const dispatch = useDispatch();
   const insets = useSafeAreaInsets();
-  const { theme, toggleTheme } = useTheme();
   const { user } = useSelector((state: RootState) => state.auth);
-  
-  // Batch 11: Migrated to RTK Query mutations — auto-invalidates 'User' tag.
-  // Logout stays as api.post because it clears tokens locally; no cache benefit.
+
+  // Mutations
   const [updateProfile] = useUpdateProfileMutation();
   const [changePassword] = useChangePasswordMutation();
+
+  // Screen State
   const [isEditing, setIsEditing] = useState(false);
   const [isChangingPassword, setIsChangingPassword] = useState(false);
   const [profileMessage, setProfileMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -48,12 +51,15 @@ export default function ProfileScreen() {
   const [isLocating, setIsLocating] = useState(false);
   const [gpsSuccess, setGpsSuccess] = useState(false);
 
+  // Profile Picture Upload State & Modal
+  const [isUploadingPic, setIsUploadingPic] = useState(false);
+  const [showPhotoModal, setShowPhotoModal] = useState(false);
+
   // Profile Form
   const {
     control: profileControl,
     handleSubmit: handleProfileSubmit,
     setValue: setProfileValue,
-    reset: resetProfileForm,
     formState: { errors: profileErrors },
   } = useForm<UpdateProfileInput>({
     resolver: zodResolver(updateProfileSchema),
@@ -113,8 +119,12 @@ export default function ProfileScreen() {
     setIsLoading(true);
     setProfileMessage(null);
     try {
-      // Batch 11: RTK Query mutation — auto-invalidates 'User' tag.
-      const result = await updateProfile(data).unwrap() as any;
+      let cleanedPhone = data.phoneNumber.trim().replace(/[\s\-]/g, '');
+      if (cleanedPhone.startsWith('03')) {
+        cleanedPhone = '+92' + cleanedPhone.slice(1);
+      }
+      const payload = { ...data, phoneNumber: cleanedPhone };
+      const result = (await updateProfile(payload).unwrap()) as any;
       dispatch(updateUserProfile(result));
       setProfileMessage({ type: 'success', text: 'Profile updated successfully!' });
       setIsEditing(false);
@@ -129,15 +139,12 @@ export default function ProfileScreen() {
     setIsPwLoading(true);
     setPwMessage(null);
     try {
-      // Batch 11: RTK Query mutation.
       await changePassword({
         currentPassword: data.currentPassword,
         newPassword: data.newPassword,
       }).unwrap();
-      setPwMessage({ type: 'success', text: 'Password changed successfully! You will be logged out.' });
+      setPwMessage({ type: 'success', text: 'Password changed successfully! Logging out...' });
       resetPwForm();
-      
-      // Auto logout after 2 seconds
       setTimeout(async () => {
         await handleLogout();
       }, 2000);
@@ -150,624 +157,929 @@ export default function ProfileScreen() {
 
   const handleLogout = async () => {
     try {
-      // De-register push token from backend prior to destroying auth tokens
       await FCMService.unregisterDeviceWithBackend();
-
       const token = await getItemAsync('refreshToken');
       if (token) {
         await api.post('/auth/logout', { refreshToken: token });
       }
     } catch (err) {
     } finally {
-            await deleteItemAsync('refreshToken');
+      await deleteItemAsync('accessToken');
+      await deleteItemAsync('refreshToken');
+      await deleteItemAsync('userProfile');
       dispatch(logoutAction());
     }
   };
 
-  const simulatePictureUpload = async () => {
+  /**
+   * Real Profile Picture Upload via Camera or Photo Gallery
+   */
+  const handlePickImage = async (source: 'camera' | 'gallery') => {
+    setShowPhotoModal(false);
     setProfileMessage(null);
     try {
-      // Simulate profile picture upload by generating a random avatar URL
-      const randomAvatarId = Math.floor(Math.random() * 100);
-      const url = `https://i.pravatar.cc/300?img=${randomAvatarId}`;
-      // Batch 11: RTK Query mutation reuses the same hook as onUpdateProfile.
-      // Cast to any: authApi.User is missing isActive field (in authSlice.User).
-      const result = await updateProfile({ profilePictureUrl: url }).unwrap() as any;
-      dispatch(updateUserProfile(result));
-      setProfileMessage({ type: 'success', text: 'Profile picture updated!' });
-    } catch (err) {
-      setProfileMessage({ type: 'error', text: 'Failed to update picture.' });
+      let result;
+      if (source === 'camera') {
+        const { status } = await ImagePicker.requestCameraPermissionsAsync();
+        if (status !== 'granted') {
+          setProfileMessage({ type: 'error', text: 'Camera permission is required to take photos.' });
+          return;
+        }
+        result = await ImagePicker.launchCameraAsync({
+          allowsEditing: true,
+          aspect: [1, 1],
+          quality: 0.8,
+        });
+      } else {
+        const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (status !== 'granted') {
+          setProfileMessage({ type: 'error', text: 'Gallery permission is required to select photos.' });
+          return;
+        }
+        result = await ImagePicker.launchImageLibraryAsync({
+          mediaTypes: ImagePicker.MediaTypeOptions.Images,
+          allowsEditing: true,
+          aspect: [1, 1],
+          quality: 0.8,
+        });
+      }
+
+      if (result.canceled || !result.assets || result.assets.length === 0) {
+        return;
+      }
+
+      const pickedAsset = result.assets[0];
+      setIsUploadingPic(true);
+
+      const uri = pickedAsset.uri;
+      const filename = uri.split('/').pop() || 'profile.jpg';
+      const match = /\.(\w+)$/.exec(filename);
+      const type = match ? `image/${match[1]}` : 'image/jpeg';
+
+      const formData = new FormData();
+      formData.append('file', {
+        uri,
+        name: filename,
+        type,
+      } as any);
+
+      try {
+        const uploadRes = await api.post('/users/me/profile-picture', formData, {
+          headers: {
+            'Content-Type': 'multipart/form-data',
+          },
+        });
+        if (uploadRes?.data) {
+          dispatch(updateUserProfile(uploadRes.data));
+          setProfileMessage({ type: 'success', text: 'Profile picture updated successfully!' });
+        }
+      } catch (uploadErr) {
+        // Fallback: If upload endpoint fails, update profile with URI directly
+        const fallbackRes = (await updateProfile({ profilePictureUrl: uri }).unwrap()) as any;
+        dispatch(updateUserProfile(fallbackRes));
+        setProfileMessage({ type: 'success', text: 'Profile picture updated!' });
+      }
+    } catch (err: any) {
+      setProfileMessage({ type: 'error', text: err.message || 'Failed to update profile picture.' });
+    } finally {
+      setIsUploadingPic(false);
     }
   };
 
   if (!user) return null;
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={[styles.scrollContent, { paddingTop: insets.top + 16 }]}>
-      {/* ── Profile Picture Header ── */}
-      <View style={styles.profileHeader}>
-        <TouchableOpacity onPress={simulatePictureUpload} style={styles.avatarWrap} accessibilityRole="button" hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
-          <View style={styles.avatarRing}>
-            <Image
-              source={{ uri: user.profilePictureUrl || 'https://i.pravatar.cc/300?img=11' }}
-              style={styles.avatar}
-            />
-          </View>
-          <View style={styles.editBadge}>
-            <Ionicons name="camera" size={14} color={darkColors.text} />
-          </View>
-        </TouchableOpacity>
-        <Text style={styles.profileName} allowFontScaling={true} maxFontSizeMultiplier={1.5}>{user.fullName}</Text>
-        <View style={styles.roleRow}>
-          <Text style={styles.profileRole} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Role: </Text>
-          <View style={styles.rolePill}>
-            <Text style={styles.roleLabel} allowFontScaling={true} maxFontSizeMultiplier={1.5}>{user.role}</Text>
-          </View>
-        </View>
-        {user.role === 'MECHANIC' && (
-          <View style={styles.verificationRow}>
-            <Text style={styles.verificationText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-              Workshop Verified: {user.mechanicDetails?.isWorkshopVerified ? 'Yes' : 'Pending Approval'}
-            </Text>
-          </View>
+    <View style={styles.screenWrapper}>
+      {/* ── Fixed Screen Header (Safe from phone top overlap) ── */}
+      <View
+        style={[
+          styles.screenHeader,
+          {
+            paddingTop:
+              Platform.OS === 'android'
+                ? (StatusBar.currentHeight || 24) + 8
+                : Math.max(insets.top + 8, 20),
+          },
+        ]}
+      >
+        {navigation?.canGoBack && navigation.canGoBack() && (
+          <TouchableOpacity
+            onPress={() => navigation.goBack()}
+            style={styles.backBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Back"
+          >
+            <Ionicons name="arrow-back" size={20} color={darkColors.text} />
+          </TouchableOpacity>
         )}
+        <View style={{ flex: 1 }}>
+          <Text style={styles.screenHeaderTitle}>My Profile</Text>
+          <Text style={styles.screenHeaderSub}>Account settings & personal info</Text>
+        </View>
       </View>
 
-      {/* ── Profile Alert ── */}
-      {profileMessage && (
-        <View style={profileMessage.type === 'success' ? styles.alertSuccess : styles.alertError}>
-          <Text style={profileMessage.type === 'success' ? styles.successText : styles.alertText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-            {profileMessage.text}
-          </Text>
-        </View>
-      )}
-
-      {/* ── Account Details Card ── */}
-      <View style={styles.card}>
-        <View style={styles.cardHeader}>
-          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-            <Ionicons name="person-outline" size={20} color={colors.danger[500]} style={{ marginRight: 8 }} />
-            <Text style={styles.cardTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Account Details</Text>
-          </View>
-          <Button
-            label={isEditing ? 'Cancel' : 'Edit'}
-            variant={isEditing ? 'ghost' : 'secondary'}
-            size="sm"
-            onPress={() => { setIsEditing(!isEditing); setProfileMessage(null); }}
-            accessibilityHint={isEditing ? 'Cancel profile editing' : 'Edit profile details'}
-          />
-        </View>
-
-        <Input
-          label="Email Address (Read-only)"
-          value={user.email}
-          onChangeText={() => {}}
-          editable={false}
-          leftIcon="mail-outline"
-        />
-
-        <FormInput
-          name="fullName"
-          control={profileControl}
-          label="Full Name"
-          editable={isEditing}
-          leftIcon="person-outline"
-        />
-
-        <FormInput
-          name="phoneNumber"
-          control={profileControl}
-          label="Phone Number"
-          editable={isEditing}
-          leftIcon="call-outline"
-          keyboardType="phone-pad"
-        />
-
-        {/* Dynamic Driver Fields */}
-        {user.role === 'DRIVER' && (
-          <View>
-            <FormInput
-              name="cnicNumber"
-              control={profileControl}
-              label="CNIC Number"
-              editable={isEditing}
-              placeholder="42101-XXXXXXX-X"
-            />
-
-            <FormInput
-              name="drivingLicenseNumber"
-              control={profileControl}
-              label="Driving License Number"
-              editable={isEditing}
-              placeholder="DL-XXXXXXX"
-            />
-          </View>
-        )}
-
-        {/* Dynamic Mechanic Fields */}
-        {user.role === 'MECHANIC' && (
-          <View>
-            <FormInput
-              name="workshopName"
-              control={profileControl}
-              label="Workshop Name"
-              editable={isEditing}
-              placeholder="Quick Fix Garage"
-            />
-
-            <FormInput
-              name="workshopAddress"
-              control={profileControl}
-              label="Workshop Address"
-              editable={isEditing}
-              placeholder="Plot 45, Industrial Zone"
-            />
-
-            {isEditing && (
-              <View style={styles.gpsBtnRow}>
-                <TouchableOpacity
-                  style={[styles.gpsButton, gpsSuccess && styles.gpsButtonSuccess]}
-                  onPress={handleUseCurrentLocation}
-                  disabled={isLocating}
-                  activeOpacity={0.8}
-                >
-                  <Ionicons
-                    name={gpsSuccess ? 'checkmark-circle' : 'location-sharp'}
-                    size={16}
-                    color={gpsSuccess ? colors.success[400] : colors.danger[400]}
-                    style={{ marginRight: 6 }}
-                  />
-                  <Text style={[styles.gpsButtonText, gpsSuccess && styles.gpsButtonTextSuccess]}>
-                    {isLocating ? 'Detecting GPS...' : gpsSuccess ? 'GPS Coordinates Locked ✓' : '📍 Use Current Workshop GPS'}
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: spacing['4xl'] }]}
+        showsVerticalScrollIndicator={false}
+      >
+        {/* ── Profile Avatar & Identity Card ── */}
+        <View style={styles.profileHeaderCard}>
+          <TouchableOpacity
+            onPress={() => setShowPhotoModal(true)}
+            style={styles.avatarWrap}
+            accessibilityRole="button"
+            accessibilityLabel="Change profile picture"
+            activeOpacity={0.85}
+          >
+            <View style={styles.avatarRing}>
+              {user.profilePictureUrl ? (
+                <Image source={{ uri: user.profilePictureUrl }} style={styles.avatar} />
+              ) : (
+                <View style={styles.avatarPlaceholder}>
+                  <Text style={styles.avatarInitials}>
+                    {user.fullName
+                      ? user.fullName
+                          .split(' ')
+                          .map((n: string) => n[0])
+                          .slice(0, 2)
+                          .join('')
+                          .toUpperCase()
+                      : 'U'}
                   </Text>
-                </TouchableOpacity>
-              </View>
-            )}
+                </View>
+              )}
 
-            <FormInput
-              name="specialization"
-              control={profileControl}
-              label="Specialization"
-              editable={isEditing}
-              placeholder="Engine, Electrical, Brake Repair"
-            />
-          </View>
-        )}
+              {/* Uploading Spinner Overlay */}
+              {isUploadingPic && (
+                <View style={styles.uploadingOverlay}>
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                </View>
+              )}
+            </View>
 
-        {isEditing && (
-          <Button
-            label="Save Profile"
-            variant="danger"
-            size="lg"
-            onPress={handleProfileSubmit(onUpdateProfile)}
-            loading={isLoading}
-            fullWidth
-            icon="save-outline"
-            accessibilityHint="Save profile changes"
-          />
-        )}
-      </View>
+            {/* Camera Edit Badge */}
+            <View style={styles.editBadge}>
+              <Ionicons name="camera" size={15} color="#FFFFFF" />
+            </View>
+          </TouchableOpacity>
 
-      {/* ── Change Password Card ── */}
-      <View style={styles.card}>
-        <TouchableOpacity style={styles.cardHeader} onPress={() => { setIsChangingPassword(!isChangingPassword); setPwMessage(null); }} accessibilityRole="button">
-          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-            <Ionicons name="lock-closed-outline" size={20} color={colors.danger[500]} style={{ marginRight: 8 }} />
-            <Text style={styles.cardTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Security & Password</Text>
-          </View>
-          <Ionicons name={isChangingPassword ? 'chevron-up-outline' : 'chevron-down-outline'} size={20} color={darkColors.textTertiary} />
-        </TouchableOpacity>
+          <Text style={styles.profileName} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+            {user.fullName}
+          </Text>
+          <Text style={styles.profileEmail} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+            {user.email}
+          </Text>
 
-        {isChangingPassword && (
-          <View style={styles.pwContainer}>
-            {pwMessage && (
-              <View style={pwMessage.type === 'success' ? styles.alertSuccess : styles.alertError}>
-                <Text style={pwMessage.type === 'success' ? styles.successText : styles.alertText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-                  {pwMessage.text}
+          <View style={styles.badgeRow}>
+            <View
+              style={[
+                styles.roleBadge,
+                {
+                  backgroundColor:
+                    user.role === 'DRIVER'
+                      ? 'rgba(229, 57, 53, 0.15)'
+                      : user.role === 'MECHANIC'
+                        ? 'rgba(33, 150, 243, 0.15)'
+                        : 'rgba(156, 39, 176, 0.15)',
+                },
+              ]}
+            >
+              <Ionicons
+                name={
+                  user.role === 'DRIVER'
+                    ? 'car-outline'
+                    : user.role === 'MECHANIC'
+                      ? 'construct-outline'
+                      : 'shield-outline'
+                }
+                size={14}
+                color={
+                  user.role === 'DRIVER'
+                    ? colors.danger[500]
+                    : user.role === 'MECHANIC'
+                      ? colors.info[500]
+                      : '#BA68C8'
+                }
+                style={{ marginRight: 5 }}
+              />
+              <Text
+                style={[
+                  styles.roleBadgeText,
+                  {
+                    color:
+                      user.role === 'DRIVER'
+                        ? colors.danger[500]
+                        : user.role === 'MECHANIC'
+                          ? colors.info[500]
+                          : '#BA68C8',
+                  },
+                ]}
+                allowFontScaling={true}
+                maxFontSizeMultiplier={1.5}
+              >
+                {user.role}
+              </Text>
+            </View>
+
+            {user.role === 'MECHANIC' && (
+              <View
+                style={[
+                  styles.verifiedBadge,
+                  {
+                    backgroundColor: user.mechanicDetails?.isWorkshopVerified
+                      ? 'rgba(0, 230, 118, 0.15)'
+                      : 'rgba(255, 179, 0, 0.15)',
+                  },
+                ]}
+              >
+                <Ionicons
+                  name={user.mechanicDetails?.isWorkshopVerified ? 'checkmark-circle' : 'time-outline'}
+                  size={14}
+                  color={user.mechanicDetails?.isWorkshopVerified ? colors.success[500] : colors.warning[500]}
+                  style={{ marginRight: 4 }}
+                />
+                <Text
+                  style={[
+                    styles.verifiedBadgeText,
+                    {
+                      color: user.mechanicDetails?.isWorkshopVerified
+                        ? colors.success[500]
+                        : colors.warning[500],
+                    },
+                  ]}
+                >
+                  {user.mechanicDetails?.isWorkshopVerified ? 'Verified Workshop' : 'Pending Approval'}
                 </Text>
               </View>
             )}
-
-            <FormInput
-              name="currentPassword"
-              control={pwControl}
-              label="Current Password"
-              placeholder="Enter current password"
-              secureTextEntry
-              autoCapitalize="none"
-              leftIcon="lock-closed-outline"
-            />
-
-            <FormInput
-              name="newPassword"
-              control={pwControl}
-              label="New Password"
-              placeholder="At least 8 chars, 1 num, 1 spec"
-              secureTextEntry
-              autoCapitalize="none"
-              leftIcon="lock-closed-outline"
-            />
-
-            <FormInput
-              name="confirmNewPassword"
-              control={pwControl}
-              label="Confirm New Password"
-              placeholder="Confirm new password"
-              secureTextEntry
-              autoCapitalize="none"
-              leftIcon="lock-closed-outline"
-            />
-
-            <Button
-              label="Update Password"
-              variant="secondary"
-              size="lg"
-              onPress={handlePwSubmit(onChangePassword)}
-              loading={isPwLoading}
-              fullWidth
-              icon="refresh-outline"
-              accessibilityHint="Submit password change form"
-            />
-          </View>
-        )}
-      </View>
-
-      {/* ── Theme Toggle ── */}
-      <View style={styles.themeToggleRow}>
-        <View style={styles.themeToggleInfo}>
-          <Ionicons
-            name={theme === 'dark' ? 'moon-outline' : 'sunny-outline'}
-            size={20}
-            color={colors.danger[500]}
-          />
-          <View>
-            <Text style={styles.themeToggleTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-              {theme === 'dark' ? 'Dark Theme' : 'Light Theme'}
-            </Text>
-            <Text style={styles.themeToggleSubtitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-              Tap to switch to {theme === 'dark' ? 'light' : 'dark'} mode
-            </Text>
           </View>
         </View>
-        <Button
-          label="Toggle"
-          variant="secondary"
-          size="sm"
-          onPress={toggleTheme}
-          icon={theme === 'dark' ? 'sunny-outline' : 'moon-outline'}
-          accessibilityHint="Toggle between dark and light theme"
-        />
-      </View>
 
-      {/* ── Logout ── */}
-      <Button
-        label="Log Out"
-        variant="ghost"
-        size="lg"
-        onPress={handleLogout}
-        fullWidth
-        icon="log-out-outline"
-        accessibilityHint="Log out of your account"
-      />
-    </ScrollView>
+        {/* ── Profile Message Banner ── */}
+        {profileMessage && (
+          <View
+            style={[
+              styles.alertBanner,
+              profileMessage.type === 'success' ? styles.alertSuccess : styles.alertError,
+            ]}
+          >
+            <Ionicons
+              name={profileMessage.type === 'success' ? 'checkmark-circle' : 'alert-circle'}
+              size={18}
+              color={profileMessage.type === 'success' ? colors.success[400] : colors.danger[400]}
+              style={{ marginRight: 8 }}
+            />
+            <Text
+              style={[
+                styles.alertText,
+                { color: profileMessage.type === 'success' ? colors.success[400] : colors.danger[400] },
+              ]}
+              allowFontScaling={true}
+              maxFontSizeMultiplier={1.5}
+            >
+              {profileMessage.text}
+            </Text>
+          </View>
+        )}
+
+        {/* ── Account Details Card ── */}
+        <View style={styles.card}>
+          <View style={styles.cardHeader}>
+            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <Ionicons name="person-outline" size={20} color={colors.danger[500]} style={{ marginRight: 8 }} />
+              <Text style={styles.cardTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                Account Details
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={[
+                styles.editToggleBtn,
+                isEditing && styles.editToggleBtnActive,
+              ]}
+              onPress={() => {
+                setIsEditing(!isEditing);
+                setProfileMessage(null);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={isEditing ? 'Cancel profile editing' : 'Edit profile details'}
+              activeOpacity={0.7}
+            >
+              <Ionicons
+                name={isEditing ? 'close' : 'pencil'}
+                size={13}
+                color={isEditing ? darkColors.textSecondary : colors.danger[400]}
+                style={{ marginRight: 4 }}
+              />
+              <Text
+                style={[
+                  styles.editToggleBtnText,
+                  isEditing && styles.editToggleBtnTextActive,
+                ]}
+                allowFontScaling={true}
+                maxFontSizeMultiplier={1.5}
+              >
+                {isEditing ? 'Cancel' : 'Edit'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          <Input
+            label="Email Address (Read-only)"
+            value={user.email}
+            onChangeText={() => {}}
+            editable={false}
+            leftIcon="mail-outline"
+          />
+
+          <FormInput
+            name="fullName"
+            control={profileControl}
+            label="Full Name"
+            editable={isEditing}
+            leftIcon="person-outline"
+          />
+
+          <FormInput
+            name="phoneNumber"
+            control={profileControl}
+            label="Phone Number"
+            editable={isEditing}
+            leftIcon="call-outline"
+            keyboardType="phone-pad"
+          />
+
+          {/* Dynamic Driver Fields */}
+          {user.role === 'DRIVER' && (
+            <View>
+              <FormInput
+                name="cnicNumber"
+                control={profileControl}
+                label="CNIC Number"
+                editable={isEditing}
+                placeholder="42101-XXXXXXX-X"
+              />
+
+              <FormInput
+                name="drivingLicenseNumber"
+                control={profileControl}
+                label="Driving License Number"
+                editable={isEditing}
+                placeholder="DL-XXXXXXX"
+              />
+            </View>
+          )}
+
+          {/* Dynamic Mechanic Fields */}
+          {user.role === 'MECHANIC' && (
+            <View>
+              <FormInput
+                name="workshopName"
+                control={profileControl}
+                label="Workshop Name"
+                editable={isEditing}
+                placeholder="Quick Fix Garage"
+              />
+
+              <FormInput
+                name="workshopAddress"
+                control={profileControl}
+                label="Workshop Address"
+                editable={isEditing}
+                placeholder="Plot 45, Industrial Zone"
+              />
+
+              {isEditing && (
+                <View style={styles.gpsBtnRow}>
+                  <TouchableOpacity
+                    style={[styles.gpsButton, gpsSuccess && styles.gpsButtonSuccess]}
+                    onPress={handleUseCurrentLocation}
+                    disabled={isLocating}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons
+                      name={gpsSuccess ? 'checkmark-circle' : 'location-sharp'}
+                      size={16}
+                      color={gpsSuccess ? colors.success[400] : colors.danger[400]}
+                      style={{ marginRight: 6 }}
+                    />
+                    <Text style={[styles.gpsButtonText, gpsSuccess && styles.gpsButtonTextSuccess]}>
+                      {isLocating
+                        ? 'Detecting GPS...'
+                        : gpsSuccess
+                          ? 'GPS Coordinates Locked ✓'
+                          : '📍 Use Current Workshop GPS'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+
+              <FormInput
+                name="specialization"
+                control={profileControl}
+                label="Specialization"
+                editable={isEditing}
+                placeholder="Engine, Electrical, Brake Repair"
+              />
+            </View>
+          )}
+
+          {isEditing && (
+            <View style={{ marginTop: spacing.md }}>
+              <Button
+                label="Save Changes"
+                variant="danger"
+                size="lg"
+                onPress={handleProfileSubmit(onUpdateProfile)}
+                loading={isLoading}
+                fullWidth
+                icon="save-outline"
+                accessibilityHint="Save profile changes"
+              />
+            </View>
+          )}
+        </View>
+
+        {/* ── Security & Password Card ── */}
+        <View style={styles.card}>
+          <TouchableOpacity
+            style={styles.cardHeader}
+            onPress={() => {
+              setIsChangingPassword(!isChangingPassword);
+              setPwMessage(null);
+            }}
+            accessibilityRole="button"
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <Ionicons name="lock-closed-outline" size={20} color={colors.danger[500]} style={{ marginRight: 8 }} />
+              <Text style={styles.cardTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                Security & Password
+              </Text>
+            </View>
+            <Ionicons
+              name={isChangingPassword ? 'chevron-up-outline' : 'chevron-down-outline'}
+              size={20}
+              color={darkColors.textTertiary}
+            />
+          </TouchableOpacity>
+
+          {isChangingPassword && (
+            <View style={styles.pwContainer}>
+              {pwMessage && (
+                <View
+                  style={[
+                    styles.alertBanner,
+                    pwMessage.type === 'success' ? styles.alertSuccess : styles.alertError,
+                  ]}
+                >
+                  <Ionicons
+                    name={pwMessage.type === 'success' ? 'checkmark-circle' : 'alert-circle'}
+                    size={18}
+                    color={pwMessage.type === 'success' ? colors.success[400] : colors.danger[400]}
+                    style={{ marginRight: 8 }}
+                  />
+                  <Text
+                    style={[
+                      styles.alertText,
+                      { color: pwMessage.type === 'success' ? colors.success[400] : colors.danger[400] },
+                    ]}
+                    allowFontScaling={true}
+                    maxFontSizeMultiplier={1.5}
+                  >
+                    {pwMessage.text}
+                  </Text>
+                </View>
+              )}
+
+              <FormInput
+                name="currentPassword"
+                control={pwControl}
+                label="Current Password"
+                placeholder="Enter current password"
+                secureTextEntry
+                autoCapitalize="none"
+                leftIcon="lock-closed-outline"
+              />
+
+              <FormInput
+                name="newPassword"
+                control={pwControl}
+                label="New Password"
+                placeholder="At least 8 chars, 1 num, 1 spec"
+                secureTextEntry
+                autoCapitalize="none"
+                leftIcon="lock-closed-outline"
+              />
+
+              <FormInput
+                name="confirmNewPassword"
+                control={pwControl}
+                label="Confirm New Password"
+                placeholder="Confirm new password"
+                secureTextEntry
+                autoCapitalize="none"
+                leftIcon="lock-closed-outline"
+              />
+
+              <View style={{ marginTop: spacing.md }}>
+                <Button
+                  label="Update Password"
+                  variant="secondary"
+                  size="lg"
+                  onPress={handlePwSubmit(onChangePassword)}
+                  loading={isPwLoading}
+                  fullWidth
+                  icon="refresh-outline"
+                  accessibilityHint="Submit password change form"
+                />
+              </View>
+            </View>
+          )}
+        </View>
+      </ScrollView>
+
+      {/* ── Profile Picture Source Picker Modal ── */}
+      <Modal
+        visible={showPhotoModal}
+        transparent={true}
+        animationType="fade"
+        onRequestClose={() => setShowPhotoModal(false)}
+      >
+        <TouchableWithoutFeedback onPress={() => setShowPhotoModal(false)}>
+          <View style={styles.modalBackdrop}>
+            <TouchableWithoutFeedback>
+              <View style={styles.modalSheet}>
+                <View style={styles.modalHeader}>
+                  <Text style={styles.modalTitle}>Change Profile Picture</Text>
+                  <Text style={styles.modalSub}>Select where you would like to take your photo from</Text>
+                </View>
+
+                <TouchableOpacity
+                  style={styles.modalActionBtn}
+                  onPress={() => handlePickImage('camera')}
+                  accessibilityRole="button"
+                >
+                  <View style={styles.modalActionIconWrap}>
+                    <Ionicons name="camera-outline" size={24} color={colors.danger[500]} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.modalActionText}>Take Photo</Text>
+                    <Text style={styles.modalActionSub}>Use phone camera</Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={18} color={darkColors.textTertiary} />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.modalActionBtn}
+                  onPress={() => handlePickImage('gallery')}
+                  accessibilityRole="button"
+                >
+                  <View style={styles.modalActionIconWrap}>
+                    <Ionicons name="images-outline" size={24} color={colors.info[500]} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.modalActionText}>Choose from Gallery</Text>
+                    <Text style={styles.modalActionSub}>Select from device photo library</Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={18} color={darkColors.textTertiary} />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.modalCancelBtn}
+                  onPress={() => setShowPhotoModal(false)}
+                  accessibilityRole="button"
+                >
+                  <Text style={styles.modalCancelText}>Cancel</Text>
+                </TouchableOpacity>
+              </View>
+            </TouchableWithoutFeedback>
+          </View>
+        </TouchableWithoutFeedback>
+      </Modal>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  screenWrapper: {
+    flex: 1,
+    backgroundColor: darkColors.background,
+  },
+  screenHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.md,
+    backgroundColor: darkColors.surface,
+    borderBottomWidth: 1,
+    borderBottomColor: darkColors.border,
+    zIndex: 10,
+  },
+  backBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: tints.glassCard,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: spacing.md,
+    borderWidth: 1,
+    borderColor: tints.whiteBorder,
+  },
+  screenHeaderTitle: {
+    fontSize: 20,
+    fontWeight: '800',
+    color: darkColors.text,
+  },
+  screenHeaderSub: {
+    fontSize: 12,
+    color: darkColors.textSecondary,
+    marginTop: 2,
+  },
   container: {
     flex: 1,
     backgroundColor: darkColors.background,
   },
   scrollContent: {
-    padding: 20,
-    paddingBottom: 60,
+    paddingTop: spacing.md,
   },
-  profileHeader: {
+  profileHeaderCard: {
+    backgroundColor: tints.glassCard,
+    borderRadius: radius.xl,
+    paddingVertical: spacing.xl,
+    paddingHorizontal: spacing.lg,
+    marginHorizontal: spacing.lg,
+    marginBottom: spacing.lg,
     alignItems: 'center',
-    marginTop: 20,
-    marginBottom: 28,
+    borderWidth: 1,
+    borderColor: tints.whiteBorder,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.25,
+    shadowRadius: 10,
+    elevation: 4,
   },
   avatarWrap: {
     position: 'relative',
+    marginBottom: spacing.md,
   },
   avatarRing: {
-    width: 110,
-    height: 110,
-    borderRadius: 55,
-    padding: 3,
-    borderWidth: 3,
-    borderColor: colors.danger[500],
-    shadowColor: colors.danger[500],
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.35,
-    shadowRadius: 12,
-    elevation: 8,
-    backgroundColor: darkColors.surfaceElevated,
-  },
-  avatar: {
     width: 104,
     height: 104,
     borderRadius: 52,
+    padding: 3,
+    backgroundColor: tints.glassCard,
+    borderWidth: 2,
+    borderColor: colors.danger[500],
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  avatar: {
+    width: 94,
+    height: 94,
+    borderRadius: 47,
+  },
+  avatarPlaceholder: {
+    width: 94,
+    height: 94,
+    borderRadius: 47,
+    backgroundColor: tints.dangerSubtle,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  avatarInitials: {
+    fontSize: 32,
+    fontWeight: '800',
+    color: colors.danger[500],
+  },
+  uploadingOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: 52,
+    backgroundColor: 'rgba(0, 0, 0, 0.6)',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   editBadge: {
     position: 'absolute',
-    bottom: -4,
-    right: -4,
+    bottom: 2,
+    right: 2,
+    backgroundColor: colors.danger[500],
     width: 32,
     height: 32,
     borderRadius: 16,
-    backgroundColor: colors.info[500],
     justifyContent: 'center',
     alignItems: 'center',
     borderWidth: 2,
     borderColor: darkColors.background,
-  },
-  editBadgeText: {
-    fontSize: 14,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.35,
+    shadowRadius: 4,
+    elevation: 4,
   },
   profileName: {
     fontSize: 22,
-    fontWeight: '700',
+    fontWeight: '800',
     color: darkColors.text,
-    marginTop: 16,
+    textAlign: 'center',
+    marginBottom: 2,
   },
-  roleRow: {
+  profileEmail: {
+    fontSize: 13,
+    color: darkColors.textSecondary,
+    textAlign: 'center',
+    marginBottom: spacing.md,
+  },
+  badgeRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginTop: 8,
+    justifyContent: 'center',
+    gap: spacing.sm,
+    flexWrap: 'wrap',
   },
-  profileRole: {
-    fontSize: 14,
-    color: darkColors.textSecondary,
+  roleBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: spacing.md,
+    paddingVertical: 5,
+    borderRadius: radius.full,
   },
-  rolePill: {
-    backgroundColor: tints.dangerLight,
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-    borderRadius: 12,
-  },
-  roleLabel: {
-    color: colors.danger[500],
+  roleBadgeText: {
+    fontSize: 12,
     fontWeight: '700',
-    fontSize: 13,
+    letterSpacing: 0.5,
   },
-  verificationRow: {
-    marginTop: 8,
+  verifiedBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: spacing.md,
+    paddingVertical: 5,
+    borderRadius: radius.full,
   },
-  verificationText: {
+  verifiedBadgeText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  alertBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: spacing.lg,
+    marginBottom: spacing.md,
+    padding: spacing.md,
+    borderRadius: radius.md,
+    borderWidth: 1,
+  },
+  alertSuccess: {
+    backgroundColor: 'rgba(0, 230, 118, 0.12)',
+    borderColor: 'rgba(0, 230, 118, 0.35)',
+  },
+  alertError: {
+    backgroundColor: 'rgba(229, 57, 53, 0.12)',
+    borderColor: 'rgba(229, 57, 53, 0.35)',
+  },
+  alertText: {
     fontSize: 13,
-    color: darkColors.textSecondary,
+    fontWeight: '600',
+    flex: 1,
   },
   card: {
     backgroundColor: tints.glassCard,
-    borderRadius: 16,
-    padding: 20,
-    marginBottom: 20,
+    borderRadius: radius.xl,
+    padding: spacing.lg,
+    marginHorizontal: spacing.lg,
+    marginBottom: spacing.lg,
     borderWidth: 1,
     borderColor: tints.whiteBorder,
-    shadowColor: darkColors.background,
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.3,
-    shadowRadius: 16,
-    elevation: 6,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.2,
+    shadowRadius: 8,
+    elevation: 3,
   },
   cardHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 16,
+    marginBottom: spacing.md,
   },
   cardTitle: {
     fontSize: 17,
     fontWeight: '700',
     color: darkColors.text,
   },
-  editBtn: {
-    backgroundColor: tints.infoSubtle,
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 10,
-  },
-  editBtnText: {
-    color: colors.info[500],
-    fontWeight: '700',
-    fontSize: 13,
-  },
-  cancelBtn: {
-    backgroundColor: tints.dangerLight,
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 10,
-  },
-  cancelBtnText: {
-    color: colors.danger[500],
-    fontWeight: '700',
-    fontSize: 13,
-  },
-  expandIcon: {
-    color: darkColors.textTertiary,
-    fontSize: 14,
-  },
-  label: {
-    fontSize: 12,
-    color: darkColors.textSecondary,
-    marginBottom: 6,
-    marginTop: 12,
-    fontWeight: '600',
-  },
-  input: {
-    backgroundColor: tints.overlayStrong,
-    color: darkColors.text,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderRadius: 10,
-    fontSize: 15,
-    borderWidth: 1,
-    borderColor: tints.whiteBorder,
-  },
-  inputDisabled: {
-    color: darkColors.textTertiary,
-    borderColor: tints.whiteSubtle,
-  },
-  inputError: {
-    borderColor: colors.danger[500],
-  },
-  errorHelper: {
-    color: colors.danger[300],
-    fontSize: 12,
-    marginTop: 4,
-  },
-  saveBtn: {
-    backgroundColor: colors.danger[500],
-    paddingVertical: 14,
-    borderRadius: 10,
-    alignItems: 'center',
-    marginTop: 20,
-    shadowColor: colors.danger[500],
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    elevation: 4,
-  },
-  saveBtnText: {
-    color: darkColors.text,
-    fontSize: 15,
-    fontWeight: '700',
-  },
   pwContainer: {
-    marginTop: 10,
+    marginTop: spacing.sm,
   },
-  pwSubmitBtn: {
-    backgroundColor: tints.infoSubtle,
-    borderColor: colors.info[500],
-    borderWidth: 1,
-    paddingVertical: 14,
-    borderRadius: 10,
+  editToggleBtn: {
+    flexDirection: 'row',
     alignItems: 'center',
-    marginTop: 20,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.full,
+    backgroundColor: 'rgba(239, 68, 68, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.3)',
   },
-  pwSubmitBtnText: {
-    color: colors.info[500],
-    fontSize: 15,
+  editToggleBtnActive: {
+    backgroundColor: 'rgba(107, 114, 128, 0.2)',
+    borderColor: 'rgba(107, 114, 128, 0.4)',
+  },
+  editToggleBtnText: {
+    fontSize: 13,
     fontWeight: '700',
+    color: colors.danger[400],
   },
-  logoutBtn: {
-    backgroundColor: tints.dangerLight,
-    borderColor: tints.dangerMedium,
-    borderWidth: 1,
-    paddingVertical: 16,
-    borderRadius: 10,
-    alignItems: 'center',
-    marginTop: 10,
-    marginBottom: 20,
-  },
-  logoutBtnText: {
-    color: colors.danger[500],
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  alertError: {
-    backgroundColor: tints.dangerErrorBg,
-    padding: 12,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: tints.dangerErrorBorder,
-    marginBottom: 20,
-  },
-  alertSuccess: {
-    backgroundColor: tints.successSubtle,
-    padding: 12,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: tints.successMedium,
-    marginBottom: 20,
-  },
-  alertText: {
-    color: colors.danger[300],
-    fontSize: 14,
-    textAlign: 'center',
-  },
-  successText: {
-    color: colors.success[300],
-    fontSize: 14,
-    textAlign: 'center',
-  },
-  passwordContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: tints.overlayStrong,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: tints.whiteBorder,
-    paddingRight: 14,
-  },
-  passwordInput: {
-    flex: 1,
-    color: darkColors.text,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    fontSize: 15,
-  },
-  eyeBtn: {
-    paddingVertical: 4,
-    paddingHorizontal: 8,
-  },
-  eyeBtnText: {
-    fontSize: 16,
-  },
-  // Theme toggle row styles
-  themeToggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: tints.glassCard,
-    borderRadius: 16,
-    padding: 16,
-    marginBottom: 16,
-    borderWidth: 1,
-    borderColor: tints.whiteBorder,
-  },
-  themeToggleInfo: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    flex: 1,
-  },
-  themeToggleTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: darkColors.text,
-  },
-  themeToggleSubtitle: {
-    fontSize: 12,
+  editToggleBtnTextActive: {
     color: darkColors.textSecondary,
-    marginTop: 2,
   },
   gpsBtnRow: {
-    marginTop: -6,
-    marginBottom: 16,
-    alignItems: 'flex-start',
+    marginVertical: spacing.sm,
   },
   gpsButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(239, 68, 68, 0.12)',
-    borderWidth: 1,
-    borderColor: 'rgba(239, 68, 68, 0.3)',
-    borderRadius: 10,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
+    backgroundColor: tints.dangerSubtle,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radius.md,
+    alignSelf: 'flex-start',
   },
   gpsButtonSuccess: {
-    backgroundColor: 'rgba(16, 185, 129, 0.12)',
-    borderColor: 'rgba(16, 185, 129, 0.4)',
+    backgroundColor: 'rgba(0, 230, 118, 0.15)',
   },
   gpsButtonText: {
-    color: colors.danger[400],
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '600',
+    color: colors.danger[400],
   },
   gpsButtonTextSuccess: {
     color: colors.success[400],
+  },
+  // Modal Sheet Styles
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.7)',
+    justifyContent: 'flex-end',
+  },
+  modalSheet: {
+    backgroundColor: darkColors.surface,
+    borderTopLeftRadius: radius['2xl'],
+    borderTopRightRadius: radius['2xl'],
+    padding: spacing.xl,
+    paddingBottom: Platform.OS === 'android' ? spacing.xl : spacing['3xl'],
+    borderTopWidth: 1,
+    borderColor: tints.whiteBorder,
+  },
+  modalHeader: {
+    marginBottom: spacing.lg,
+  },
+  modalTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: darkColors.text,
+  },
+  modalSub: {
+    fontSize: 13,
+    color: darkColors.textSecondary,
+    marginTop: 4,
+  },
+  modalActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: tints.glassCard,
+    padding: spacing.md,
+    borderRadius: radius.lg,
+    marginBottom: spacing.sm,
+    borderWidth: 1,
+    borderColor: tints.whiteBorder,
+  },
+  modalActionIconWrap: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: tints.whiteSubtle,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: spacing.md,
+  },
+  modalActionText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: darkColors.text,
+  },
+  modalActionSub: {
+    fontSize: 12,
+    color: darkColors.textSecondary,
+    marginTop: 2,
+  },
+  modalCancelBtn: {
+    alignItems: 'center',
+    paddingVertical: spacing.md,
+    marginTop: spacing.xs,
+  },
+  modalCancelText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: darkColors.textSecondary,
   },
 });

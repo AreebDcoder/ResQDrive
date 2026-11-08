@@ -321,7 +321,7 @@ export class AuthService {
       { sub: user.id, email: user.email, role: user.role },
       {
         secret: this.configService.get<string>('JWT_ACCESS_SECRET'),
-        expiresIn: '15m',
+        expiresIn: '30d',
       },
     );
 
@@ -329,7 +329,7 @@ export class AuthService {
       { sub: user.id, email: user.email, type: 'refresh' },
       {
         secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
-        expiresIn: '7d',
+        expiresIn: '90d',
       },
     );
 
@@ -338,7 +338,7 @@ export class AuthService {
       data: {
         userId: user.id,
         tokenHash,
-        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+        expiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000),
       },
     });
 
@@ -388,7 +388,7 @@ export class AuthService {
       { sub: user.id, email: user.email, role: user.role },
       {
         secret: this.configService.get<string>('JWT_ACCESS_SECRET'),
-        expiresIn: '15m',
+        expiresIn: '30d',
       },
     );
 
@@ -396,7 +396,7 @@ export class AuthService {
       { sub: user.id, email: user.email, type: 'refresh' },
       {
         secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
-        expiresIn: '7d',
+        expiresIn: '90d',
       },
     );
 
@@ -405,7 +405,7 @@ export class AuthService {
       data: {
         userId: user.id,
         tokenHash,
-        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+        expiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000),
       },
     });
 
@@ -551,7 +551,12 @@ export class AuthService {
     }
 
     if (!matchingToken || matchingToken.expiresAt < new Date()) {
-      await this.prisma.refreshToken.deleteMany({ where: { userId } });
+      await this.prisma.refreshToken.deleteMany({
+        where: {
+          userId,
+          expiresAt: { lt: new Date() },
+        },
+      });
       throw new UnauthorizedException('Session expired or token reused. Please login again.');
     }
 
@@ -741,14 +746,14 @@ export class AuthService {
         { sub: userId, email },
         {
           secret: this.configService.get<string>('JWT_ACCESS_SECRET'),
-          expiresIn: '15m',
+          expiresIn: '30d',
         },
       ),
       this.jwtService.signAsync(
         { sub: userId, email },
         {
           secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
-          expiresIn: '7d',
+          expiresIn: '90d',
         },
       ),
     ]);
@@ -763,7 +768,7 @@ export class AuthService {
     const saltRounds = 10;
     const tokenHash = await bcrypt.hash(token, saltRounds);
     const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 7);
+    expiresAt.setDate(expiresAt.getDate() + 90);
 
     await this.prisma.refreshToken.create({
       data: {

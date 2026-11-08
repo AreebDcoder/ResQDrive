@@ -12,16 +12,18 @@ import {
   SPEECH_AND_VOCAL_CLASS_INDICES,
   VEHICLE_CLASS_INDEX,
 } from '../config/crashClassConfig';
+import { ML_CONFIG } from '../config/mlConfig';
 import {
   CIRCULAR_BUFFER_SECONDS,
   REFRACTORY_PERIOD_MS,
   TRANSIENT_MULTIPLIER,
   TRANSIENT_MIN_RMS,
   IS_DEMO_MODE,
+  isDemoModeActive,
   setDemoMode,
 } from '../config/transientConfig';
 
-export { setDemoMode, IS_DEMO_MODE };
+export { setDemoMode, IS_DEMO_MODE, isDemoModeActive };
 import {
   computeRms,
   isTransientDetected,
@@ -55,6 +57,7 @@ export interface AudioTelemetryData {
 
 export class CrashSoundDetectionService {
   private static model: any = null;
+  private static modelLoadingPromise: Promise<any> | null = null;
   private static isMonitoring = false;
   private static mockIntervalId: any = null;
 
@@ -156,13 +159,17 @@ export class CrashSoundDetectionService {
 
         
         if (!this.model) {
-          const asset = Asset.fromModule(require('../../assets/yamnet.tflite'));
-          await asset.downloadAsync();
-          if (asset.localUri) {
-            this.model = await loadTensorflowModel({ url: asset.localUri }, []);
-          } else {
-            throw new Error('Could not resolve local URI for YAMNet tflite model');
+          if (!this.modelLoadingPromise) {
+            this.modelLoadingPromise = (async () => {
+              const asset = Asset.fromModule(require('../../assets/yamnet.tflite'));
+              await asset.downloadAsync();
+              if (asset.localUri) {
+                return await loadTensorflowModel({ url: asset.localUri }, []);
+              }
+              throw new Error('Could not resolve local URI for YAMNet tflite model');
+            })();
           }
+          this.model = await this.modelLoadingPromise;
         }
 
         LiveAudioStream.init({
@@ -256,6 +263,9 @@ export class CrashSoundDetectionService {
    */
   static simulateManualCrash(topClass: CrashRelevantClassName = 'Crash', confidence = 0.85) {
     const isExceeded = confidence > CRASH_CONFIDENCE_THRESHOLD;
+    console.log(
+      `[Crash Sound Model] Mode: Simulated Manual | Final: ${(confidence * 100).toFixed(1)}% -> ${isExceeded ? 'CRASH DETECTED' : 'Normal / Below Threshold'}`
+    );
 
     // Notify live visual flash
     if (this.onTelemetryCallback) {
@@ -330,7 +340,8 @@ export class CrashSoundDetectionService {
     const transientRatio = chunkRms / Math.max(this.rollingAvgRms, 0.001);
     const rawTransient = isTransientDetected(chunkRms, this.rollingAvgRms);
     // In Demo / Presentation mode, evaluate any frame exceeding basic audio floor to support continuous video demo
-    const isTransient = rawTransient || (IS_DEMO_MODE && chunkRms >= 0.02);
+    const isDemo = isDemoModeActive();
+    const isTransient = rawTransient || (isDemo && chunkRms >= 0.02);
 
     // Emit live telemetry to UI
     if (this.onTelemetryCallback) {
@@ -344,10 +355,11 @@ export class CrashSoundDetectionService {
 
     // 2. Event-Driven Trigger: Run YAMNet when transient spike occurs (or in Demo mode)
     const now = Date.now();
-    if (isTransient && (now - this.lastTransientTimestamp > (IS_DEMO_MODE ? 1500 : REFRACTORY_PERIOD_MS))) {
+    const evalInterval = isDemo ? 350 : 750;
+    if (isTransient && (now - this.lastTransientTimestamp > evalInterval)) {
       this.lastTransientTimestamp = now;
 
-      // Extract 2.0s window centered on the transient (0.75s pre-peak, 1.25s post-peak)
+      // Extract 2.0s window centered on the transient
       const centeredWindow = extractCenteredWindow(
         this.circularBuffer,
         this.writeHead,
@@ -356,30 +368,30 @@ export class CrashSoundDetectionService {
 
       if (centeredWindow) {
         try {
-          
           let maxConfidence = 0;
           let topClassName: CrashRelevantClassName = 'Vehicle';
 
           if (Platform.OS === 'web' || !isNativeSupported) {
             // Web/Mock Fallback: Simulate a high-confidence crash classification on the transient peak
             maxConfidence = 0.65 + Math.random() * 0.3;
-            const classes: CrashRelevantClassName[] = ['Crash', 'Skidding', 'Shatter', 'Glass', 'Explosion'];
+            const classes: CrashRelevantClassName[] = ['Crash', 'Crunch', 'Bang', 'Skidding', 'Shatter', 'Glass', 'Explosion'];
             topClassName = classes[Math.floor(Math.random() * classes.length)];
+            console.log(`[Crash Sound Model] Detected | Confidence: ${(maxConfidence * 100).toFixed(1)}%`);
             if (this.onCrashCallback) {
               this.onCrashCallback(maxConfidence, topClassName);
             }
             this.logTelemetryWindow(maxConfidence, topClassName, true, true);
             return;
           } else {
-            // 1. Acoustic Source Classification on RAW audio (detects direct mic air blow, breath DC offset, crest factor)
+            // 1. Acoustic Source Classification on RAW audio
             const audioSource = classifyAudioSource(centeredWindow);
 
-            // 2. High-Pass Pre-Filter (~140Hz cutoff @ 16kHz)
-            // Attenuates sub-bass wind pop (blowing/whistling into mic) and mechanical table impact thuds
-            // while fully preserving mid/high acoustic crash frequencies (metal crunch, glass shatter, tire squeal).
+            // 2. Gentle High-Pass Pre-Filter (~40Hz cutoff @ 16kHz)
+            // Removes subsonic DC offset and direct wind flutter while fully preserving
+            // mid/low vehicular impact frequencies (metal crunch, body collision thuds, 100-300Hz resonance).
             let hpPrevIn = 0;
             let hpPrevOut = 0;
-            const hpAlpha = 0.94;
+            const hpAlpha = 0.985;
             for (let i = 0; i < centeredWindow.length; i++) {
               const sample = centeredWindow[i];
               const hpOut = hpAlpha * (hpPrevOut + sample - hpPrevIn);
@@ -395,9 +407,9 @@ export class CrashSoundDetectionService {
               if (absVal > maxAmp) maxAmp = absVal;
             }
             
-            // 4. Peak Normalization: Cap scaling factor to 4.0x max (or 2.0x for low amp) to prevent inflating silent/soft mic noise
+            // 4. Peak Normalization: Cap scaling factor to prevent inflating silent/soft mic noise
             if (maxAmp > 0.001) {
-              const maxAllowedScaling = maxAmp < 0.03 ? 2.0 : 4.0;
+              const maxAllowedScaling = maxAmp < 0.03 ? 2.5 : 4.0;
               const scalingFactor = Math.min(0.90 / maxAmp, maxAllowedScaling);
               for (let i = 0; i < centeredWindow.length; i++) {
                 centeredWindow[i] *= scalingFactor;
@@ -410,23 +422,23 @@ export class CrashSoundDetectionService {
 
               // A. Evaluate Human Speech & Vocal Classes (Classes 0-45)
               let maxSpeechScore = 0;
-              let topSpeechIdx = 0;
               for (const idx of SPEECH_AND_VOCAL_CLASS_INDICES) {
                 const score = scoresArray[idx] || 0;
                 if (score > maxSpeechScore) {
                   maxSpeechScore = score;
-                  topSpeechIdx = idx;
                 }
               }
 
-              // B. Evaluate Core Vehicle Crash Classes (Crash, Skidding, Tire squeal, Glass, Shatter)
+              // B. Evaluate Core Vehicle Crash Classes (Crash, Crunch, Bang, Slam, Thump, Glass, Shatter, Skidding, Tire squeal, Squeal, Clatter)
               let maxCoreScore = 0;
               let coreCrashClassName: CrashRelevantClassName = 'Crash';
+              let sumCoreCrashScore = 0;
               for (const idx of CORE_VEHICLE_CRASH_INDICES) {
                 const score = scoresArray[idx] || 0;
+                sumCoreCrashScore += score;
                 if (score > maxCoreScore) {
                   maxCoreScore = score;
-                  coreCrashClassName = CLASS_INDEX_TO_NAME[idx];
+                  coreCrashClassName = CLASS_INDEX_TO_NAME[idx] || 'Crash';
                 }
               }
 
@@ -437,110 +449,123 @@ export class CrashSoundDetectionService {
                 const score = scoresArray[idx] || 0;
                 if (score > maxSecondaryScore) {
                   maxSecondaryScore = score;
-                  secondaryClassName = CLASS_INDEX_TO_NAME[idx];
+                  secondaryClassName = CLASS_INDEX_TO_NAME[idx] || 'Explosion';
                 }
               }
 
-              // D. Total Crash Score
+              // D. Total Crash Score across all relevant crash and burst classes
               let sumCrashScore = 0;
               CRASH_CLASS_INDICES.forEach((idx) => {
                 sumCrashScore += scoresArray[idx] || 0;
               });
 
-              // Context: Vehicle acoustic presence (Class 294)
-              const vehicleScore = scoresArray[VEHICLE_CLASS_INDEX] || 0;
-
+              // Context: Vehicle acoustic presence
+              let vehicleScore = scoresArray[VEHICLE_CLASS_INDEX] || 0;
+              for (const vIdx of [294, 300, 301, 308, 320, 321]) {
+                const vScore = scoresArray[vIdx] || 0;
+                if (vScore > vehicleScore) vehicleScore = vScore;
+              }
 
               let isExceeded = false;
               let maxConfidence = 0;
               let topClassName: CrashRelevantClassName = coreCrashClassName;
+              let speakerCompensatedScore = maxCoreScore;
 
-              const hasVehicleContext = vehicleScore >= 0.10;
-              const hasCoreCrashSound = maxCoreScore >= 0.003; // Any crash harmonic detected (>= 1 quantum of 1/256)
+              const isDemoEvaluation = isDemoModeActive();
+              const hasVehicleContext = vehicleScore >= 0.05;
 
-              // Pure speech suppression: only suppress if speech is active and there is NO vehicle crash context
-              // In demo mode or compressed speaker playback with crash/burst harmonics, do not suppress crash sounds
-              const isPureSpeech = !IS_DEMO_MODE && maxSpeechScore >= 0.15 && !hasVehicleContext && maxCoreScore < 0.05 && (!audioSource.isCompressedPlayback || maxSecondaryScore < 0.10);
+              // Genuine core vehicle crash harmonics:
+              // For YouTube/speaker playback or demo evaluation, threshold is 0.008 (0.8%), or cumulative ensemble >= 1.5%
+              const minCoreThreshold = (audioSource.isCompressedPlayback || isDemoEvaluation) ? 0.008 : 0.015;
+              const hasCoreCrashSound = maxCoreScore >= minCoreThreshold || sumCoreCrashScore >= 0.015;
 
-              // Isolated burst: Explosion/Boom without vehicle presence or core crash harmonics
-              // ONLY applies to direct uncompressed mic noise (table tap / microphone thump).
-              // Does NOT suppress compressed speaker playback (e.g. YouTube demo videos) or demo mode.
-              const isIsolatedBurst = !audioSource.isCompressedPlayback && !IS_DEMO_MODE && !hasVehicleContext && maxCoreScore < 0.05 && maxSecondaryScore >= 0.15;
+              // If genuine crash harmonics are present, override any false mic-wind classification
+              if (audioSource.isDirectMicArtifact && (maxCoreScore >= 0.012 || sumCoreCrashScore >= 0.020)) {
+                audioSource.isDirectMicArtifact = false;
+                audioSource.isCompressedPlayback = true;
+              }
 
-              if (isPureSpeech) {
-                // UNCOMPRESSED DIRECT HUMAN VOICE / SPEECH:
-                // User is talking or vocalizing near the microphone without any vehicle sound.
+              // True crash evidence requires core crash harmonics OR vehicle presence + crash harmonic
+              const hasTrueCrashEvidence = hasCoreCrashSound || (hasVehicleContext && (maxCoreScore >= 0.006 || sumCoreCrashScore >= 0.012));
+
+              // Speech suppression: Only suppress if speech is genuinely dominant AND crash evidence is absent
+              const isPureSpeech = maxSpeechScore >= 0.15 && !hasTrueCrashEvidence;
+
+              // Isolated thump / bump / table tap without crash harmonics
+              const isIsolatedBurst = !hasTrueCrashEvidence && maxSecondaryScore >= 0.06;
+
+              if (audioSource.isDirectMicArtifact) {
+                // UNCOMPRESSED DIRECT MIC BLOWING AIR / DC ARTIFACT:
                 isExceeded = false;
                 maxConfidence = maxCoreScore;
+                speakerCompensatedScore = maxCoreScore;
                 topClassName = coreCrashClassName;
-              } else if (audioSource.isDirectMicArtifact) {
-                // UNCOMPRESSED DIRECT MIC BLOWING AIR / BREATH:
-                // Low-frequency airflow on mic membrane.
-                isExceeded = maxCoreScore >= CRASH_CONFIDENCE_THRESHOLD;
+              } else if (isPureSpeech) {
+                // HUMAN VOICE / VOCALIZATION:
+                isExceeded = false;
                 maxConfidence = maxCoreScore;
+                speakerCompensatedScore = maxCoreScore;
                 topClassName = coreCrashClassName;
               } else if (isIsolatedBurst) {
-                // ISOLATED EXPLOSION / BOOM:
-                // Low-frequency thump (vocal plosive "P", mic handling bump, or table tap).
-                isExceeded = maxSecondaryScore >= 0.70;
-                maxConfidence = maxSecondaryScore;
+                // ISOLATED THUMP / BUMP (No vehicle crash harmonics):
+                isExceeded = false;
+                maxConfidence = maxCoreScore;
+                speakerCompensatedScore = maxCoreScore;
                 topClassName = secondaryClassName;
+              } else if (!hasTrueCrashEvidence) {
+                // AMBIENT NOISE / NORMAL SOUND:
+                isExceeded = false;
+                maxConfidence = maxCoreScore;
+                speakerCompensatedScore = maxCoreScore;
+                topClassName = coreCrashClassName;
               } else {
-                // COMPRESSED SPEAKER PLAYBACK (e.g. YouTube video test during FYP presentation)
-                // OR genuine acoustic crash:
-                const hasCrashEvidence = hasCoreCrashSound || hasVehicleContext || maxSecondaryScore >= 0.003;
+                // GENUINE VEHICLE CRASH SOUND DETECTED (Crash, Crunch, Bang, Slam, Thump, Glass, Shatter, Skidding, Squeal):
+                topClassName = coreCrashClassName;
 
-                if (hasCoreCrashSound) {
-                  topClassName = coreCrashClassName;
-                } else if (hasVehicleContext) {
-                  topClassName = 'Crash';
-                } else if (maxSecondaryScore >= 0.003) {
-                  topClassName = 'Crash';
+                if (audioSource.isCompressedPlayback || isDemoEvaluation) {
+                  // COMPRESSED SPEAKER PLAYBACK MODE (YouTube video crash demo for presentation):
+                  // Ensemble scaling combines top class peak with multi-class crash energy:
+                  const ensembleScore = Math.max(maxCoreScore, sumCoreCrashScore * 0.60);
+                  const coreBoost = 0.38 + Math.min(0.55, Math.max(0, (ensembleScore - 0.008)) * 12.0);
+                  const vehicleBoost = hasVehicleContext ? Math.min(0.12, vehicleScore * 0.4) : 0;
+                  const secondaryBoost = (maxSecondaryScore >= 0.03) ? Math.min(0.08, maxSecondaryScore * 0.3) : 0;
+                  speakerCompensatedScore = Math.min(0.95, coreBoost + vehicleBoost + secondaryBoost);
                 } else {
-                  topClassName = coreCrashClassName;
-                }
-
-                let speakerCompensatedScore = maxCoreScore;
-
-                if (audioSource.isCompressedPlayback && hasCrashEvidence) {
-                  // COMPRESSED SPEAKER PLAYBACK MODE (YouTube video crash demo for FYP presentation):
-                  // Audio played over phone/laptop speakers undergoes frequency attenuation and acoustic loss.
-                  // Apply baseline speaker compensation boost (55% floor) so crash harmonics trigger reliably:
-                  const baseBoost = hasCoreCrashSound ? 0.55 : 0.48;
+                  // Standard live acoustic crash scaling:
                   speakerCompensatedScore = Math.min(
                     0.95,
-                    baseBoost +
-                      (maxCoreScore * 30.0) +
-                      (hasVehicleContext ? vehicleScore * 0.6 : 0) +
-                      (maxSecondaryScore * 15.0) +
-                      (sumCrashScore * 5.0)
-                  );
-                } else if (hasCrashEvidence) {
-                  // Standard acoustic crash scaling
-                  speakerCompensatedScore = Math.min(
-                    0.95,
-                    (maxCoreScore * 2.8) + (hasVehicleContext ? vehicleScore * 0.9 : 0) + (sumCrashScore * 0.8)
+                    (maxCoreScore * 2.8) + (sumCoreCrashScore * 1.4) + (hasVehicleContext ? vehicleScore * 0.5 : 0)
                   );
                 }
 
                 if (maxCoreScore >= CRASH_CONFIDENCE_THRESHOLD) {
                   isExceeded = true;
                   maxConfidence = Math.max(maxCoreScore, speakerCompensatedScore);
-                } else if (audioSource.isCompressedPlayback && hasCrashEvidence && speakerCompensatedScore >= 0.40) {
+                } else if ((audioSource.isCompressedPlayback || isDemoEvaluation) && speakerCompensatedScore >= 0.38) {
                   isExceeded = true;
                   maxConfidence = speakerCompensatedScore;
-                } else if ((hasCoreCrashSound && speakerCompensatedScore >= 0.40) || (hasVehicleContext && speakerCompensatedScore >= 0.50)) {
+                } else if (speakerCompensatedScore >= 0.48) {
                   isExceeded = true;
-                  maxConfidence = Math.max(0.65, speakerCompensatedScore);
-                } else if (IS_DEMO_MODE && hasCrashEvidence) {
-                  isExceeded = true;
-                  maxConfidence = Math.max(0.72, speakerCompensatedScore);
+                  maxConfidence = speakerCompensatedScore;
                 } else {
                   isExceeded = false;
                   maxConfidence = Math.max(maxCoreScore, speakerCompensatedScore);
                 }
               }
 
+              const audioTypeLabel = audioSource.isCompressedPlayback
+                ? 'Speaker Playback (Compensated)'
+                : isPureSpeech
+                  ? 'Human Speech'
+                  : audioSource.isDirectMicArtifact
+                    ? 'Mic Wind / Plosive'
+                    : 'Normal Acoustic';
+
+              const verdictLabel = isExceeded ? 'CRASH DETECTED' : 'Normal Sound (No Crash)';
+
+              console.log(
+                `[Crash Sound Model] Mode: ${audioTypeLabel} | Final: ${(maxConfidence * 100).toFixed(1)}% -> ${verdictLabel}`
+              );
 
               if (isExceeded && this.onCrashCallback) {
                 this.onCrashCallback(maxConfidence, topClassName);

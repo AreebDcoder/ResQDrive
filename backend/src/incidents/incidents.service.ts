@@ -117,8 +117,8 @@ export class IncidentsService {
 
     this.logger.log(`Incident created: ${incident.id} for user ${userId} (Address: ${incident.address})`);
 
-    // Dispatch push notification to user's registered devices when an active or severe incident is created
-    if (dto.status === IncidentStatus.ACTIVE || dto.severity === 'SEVERE' || dto.severity === 'MODERATE') {
+    // Dispatch push notification only for non-auto/manual incidents (auto crashes are handled by emergency dispatch)
+    if (dto.type !== 'AUTO' && !dto.alertDispatchStatus && (dto.status === IncidentStatus.ACTIVE || dto.severity === 'SEVERE' || dto.severity === 'MODERATE')) {
       await this.notificationsService
         .send(
           userId,

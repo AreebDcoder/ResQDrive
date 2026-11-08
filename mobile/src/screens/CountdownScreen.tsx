@@ -156,30 +156,31 @@ export default function CountdownScreen({ navigation, route }: any) {
     [severity, latitude, longitude, createIncident],
   );
 
-  const handleCancel = useCallback(
-    async (method: 'BUTTON' | 'VOICE' = 'BUTTON') => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
-      setIsCancelled(true);
-      MultiModalFusionService.reset(); // Clear 3-minute cooldown lockout so user can re-test immediately
-      await logIncident('FALSE_ALARM');
-      setTimeout(() => navigation.goBack(), 1200);
-    },
-    [logIncident, navigation],
-  );
+const handleCancel = useCallback(
+  async (method: 'BUTTON' | 'VOICE' = 'BUTTON') => {
+    if (intervalRef.current) clearInterval(intervalRef.current);
+    VoiceCommandService.stopListening();
+    setIsCancelled(true);
+    MultiModalFusionService.reset();
+    await logIncident('FALSE_ALARM');
+    setTimeout(() => {
+      if (navigation.canGoBack()) {
+        navigation.goBack();
+      } else {
+        navigation.navigate('Home'); // Or your main tab/dashboard screen route name
+      }
+    }, 1200);
+  },
+  [logIncident, navigation],
+);
 
   const handleTimeout = useCallback(async () => {
     // CRITICAL FIX: Guard against duplicate dispatch.
-    // Without this guard, handleTimeout is called in an INFINITE LOOP:
-    // 1. Timer hits 0 → handleTimeout() runs
-    // 2. handleTimeout calls dispatch(fetchContactsSuccess(...)) → contacts changes
-    // 3. handleTimeout is recreated (useCallback dep on contacts)
-    // 4. The interval useEffect [handleTimeout] re-runs → creates NEW interval
-    // 5. secondsLeft is 0 → new interval's first tick: prev=0, prev<=1 → handleTimeout() AGAIN
-    // 6. Loop repeats, sending 9+ SMS, multiple WhatsApp, multiple emails
     if (hasDispatchedRef.current) return;
     hasDispatchedRef.current = true;
 
     if (intervalRef.current) clearInterval(intervalRef.current);
+    VoiceCommandService.stopListening();
     setIsDispatching(true);
 
     // 0. Ensure contacts are strictly ordered by priority (Priority 1 first, Priority 2 second...)
@@ -252,10 +253,10 @@ export default function CountdownScreen({ navigation, route }: any) {
       if (nativeAddr && nativeAddr.trim().length > 3) {
         address = nativeAddr.trim();
       } else {
-        const geoRes = await fetch(
-          `https://nominatim.openstreetmap.org/reverse?format=json&lat=${realLat}&lon=${realLng}`,
-          { headers: { 'User-Agent': 'ResQDrive/1.0' } }
-        );
+      const geoRes = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?format=json&lat=${realLat}&lon=${realLng}&accept-language=en`,
+        { headers: { 'User-Agent': 'ResQDrive/1.0' } }
+      );
         const geoData = await geoRes.json();
         if (geoData?.address) {
           const addr = geoData.address;
@@ -298,29 +299,44 @@ export default function CountdownScreen({ navigation, route }: any) {
     // ═══ STEP 2: Trigger Module 6.8 (RoboCall voice call + RoboSMS) ═══
     let acknowledgeUrl: string | undefined;
     let emergencyNotificationResult: any = null;
-    let roboCallSucceeded = false;
+    let backendReachable = false;
+    let roboCallSucceeded = false;   // did RoboCall actually place a call to priority 1?
+    let roboSmsSucceeded = false;    // did RoboSMS actually send an SMS to priority 1?
     try {
       // Batch 11: RTK Query mutation. Invalidates 'Emergency' tag.
       const response = await triggerEmergency({
         incidentId: incident?.id,
-        severity,
-        message: `Accident detected (${severity})`,
+        severity: evaluatedSeverity,
+        message: `Accident detected (${evaluatedSeverity})`,
         latitude: realLat,
         longitude: realLng,
         address: address || incident?.address,
       }).unwrap();
       emergencyNotificationResult = response;
       acknowledgeUrl = response?.acknowledgeUrl;
-      roboCallSucceeded = true;
+      backendReachable = true;
+      // CRITICAL: Read the actual RoboCall/RoboSMS success flags from the backend response.
+      // These are the SOLE signals used to decide whether to fire SIM call/SMS fallback.
+      //   roboCallSucceeded=true  → RoboCall placed, skip SIM call to primary
+      //   roboCallSucceeded=false → RoboCall failed/missing creds, call primary from SIM
+      //   roboSmsSucceeded=true   → RoboSMS sent, skip SIM SMS
+      //   roboSmsSucceeded=false  → RoboSMS failed/missing creds, send SIM SMS
+      roboCallSucceeded = response?.roboCallSucceeded === true;
+      roboSmsSucceeded = response?.roboSmsSucceeded === true;
+      console.log(`[Countdown] STEP 2: backendReachable=true, roboCallSucceeded=${roboCallSucceeded}, roboSmsSucceeded=${roboSmsSucceeded}`);
       setDispatchStatus(prev => ({ ...prev, module68: 'triggered' }));
     } catch (err: any) {
-      roboCallSucceeded = false;
+      // Network error / timeout / 4xx / 5xx — backend completely unreachable.
+      // Both RoboCall and RoboSMS effectively failed. Fire SIM fallback for both.
+      backendReachable = false;
+      console.log('[Countdown] STEP 2 FAILED (backend unreachable):', err?.response?.data?.message || err?.message);
       setDispatchStatus(prev => ({ ...prev, module68: 'failed' }));
     }
 
     // ═══ STEP 3: Multi-channel dispatch (WhatsApp Cloud API + Email + Push) ═══
     let backendSucceeded = false;
     let smsSentViaBackend = false;
+    console.log('[Countdown] STEP 3: Calling dispatchAlert (WhatsApp + Push + Email)...');
     try {
       // Batch 11: RTK Query mutation. Invalidates 'Emergency' tag.
       const response = await dispatchAlert({
@@ -331,9 +347,10 @@ export default function CountdownScreen({ navigation, route }: any) {
         latitude: realLat,
         longitude: realLng,
         address: address || incident?.address,
-        severity,
+        severity: evaluatedSeverity,     // ← CHANGED: was `severity` (stale state), now uses ML result
         contacts: dispatchContacts,
       }).unwrap();
+      console.log('[Countdown] STEP 3: dispatchAlert succeeded:', JSON.stringify(response?.channels));  // ← NEW
       setBackendChannels(response?.channels);
       setIsDevMode(response?.devMode ?? true);
       const respChannels = response?.channels;
@@ -346,7 +363,9 @@ export default function CountdownScreen({ navigation, route }: any) {
 
       if (anySent) {
         backendSucceeded = true;
-        smsSentViaBackend = respChannels.sms.status === 'SENT';
+        // True only if SMS was actually sent AND RoboSMS is configured (not in dev mode).
+        // This is the signal the SIM-SMS fallback uses to decide whether to fire.
+        smsSentViaBackend = respChannels.sms.status === 'SENT' && !respChannels.sms.devMode;
         setDispatchStatus(prev => ({
           ...prev,
           backend: 'sent',
@@ -360,15 +379,23 @@ export default function CountdownScreen({ navigation, route }: any) {
           ...prev, backend: 'failed', push: 'failed', email: 'failed', sms: 'pending', whatsapp: 'failed',
         }));
       }
-    } catch (err) {
+    } catch (err: any) {
+      console.error('[Countdown] STEP 3: dispatchAlert FAILED:', err?.response?.data || err?.message || err);  // ← NEW
       setDispatchStatus(prev => ({
         ...prev, backend: 'failed', push: 'failed', email: 'failed', sms: 'pending', whatsapp: 'failed',
       }));
     }
 
-    // ═══ STEP 4: Direct background SMS (device-side fallback) ═══
+    // ═══ STEP 4: Direct background SMS (device-side fallback — ONLY when RoboSMS failed) ═══
+    // CRITICAL: Gate on roboSmsSucceeded (from STEP 2 response), NOT on smsSentViaBackend
+    // or backendReachable. The mobile must send SIM SMS if and only if the backend's
+    // RoboSMS actually failed (missing creds, API error, or backend unreachable).
+    //   - Internet + RoboSMS API OK    → roboSmsSucceeded=true  → SKIP SIM SMS
+    //   - Internet + RoboSMS API fail  → roboSmsSucceeded=false → SEND SIM SMS
+    //   - No internet (trigger failed) → roboSmsSucceeded=false → SEND SIM SMS
     let autoSmsSent = false;
-    const backendSmsFailed = !backendSucceeded || (backendSucceeded && !smsSentViaBackend);
+    const backendSmsFailed = !roboSmsSucceeded;
+    console.log(`[Countdown] STEP 4: backendSmsFailed=${backendSmsFailed} (roboSmsSucceeded=${roboSmsSucceeded})`);
 
     if (dispatchContacts.length > 0 && backendSmsFailed) {
       const backendBase = (api.defaults.baseURL || '').replace(/\/api\/?$/, '').replace(/\/$/, '');
@@ -416,18 +443,23 @@ export default function CountdownScreen({ navigation, route }: any) {
     }
 
     // ═══ STEP 4.5: Direct Phone Call — only if RoboCall FAILED ═══
+    // CRITICAL: Gate on roboCallSucceeded (from STEP 2 response), NOT on backendReachable.
+    //   - Internet + RoboCall API OK    → roboCallSucceeded=true  → SKIP SIM call
+    //   - Internet + RoboCall API fail  → roboCallSucceeded=false → CALL primary from SIM
+    //   - No internet (trigger failed)  → roboCallSucceeded=false → CALL primary from SIM
     if (dispatchContacts.length > 0 && dispatchContacts[0]?.phoneNumber) {
       if (!roboCallSucceeded) {
         // RoboCall failed — call primary contact instantly from mobile SIM
         const primaryTarget = dispatchContacts[0];
+        console.log(`[Countdown] STEP 4.5: RoboCall failed — calling primary ${primaryTarget.name} from SIM`);
         try {
           await makeDirectPhoneCall(primaryTarget.phoneNumber);
         } catch (callErr) {
           // Call failed — SOS escalation will handle subsequent contacts
         }
+      } else {
+        console.log('[Countdown] STEP 4.5: RoboCall succeeded — skipping SIM call to primary');
       }
-      // If RoboCall succeeded — DON'T call from mobile.
-      // SOS screen auto-escalation handles calling contacts one by one with 60s timeout.
     }
 
     // ═══ STEP 5: Local push notification on device ═══
@@ -452,11 +484,23 @@ export default function CountdownScreen({ navigation, route }: any) {
         severity: severity.toLowerCase(),
         incidentId: incident?.id || null,
         sessionId: emergencyNotificationResult?.sessionId || null,
-        initialContactIndex: roboCallSucceeded ? 0 : 1,
+        shareToken: emergencyNotificationResult?.shareToken || null,
+        // If RoboCall worked → skip primary (already called) → start with index 1
+        // If RoboCall failed → STEP 4.5 already called primary from SIM → start with index 1
+        initialContactIndex: 1,
+        // Tell SOS screen whether RoboCall succeeded:
+        //   true  → disable 60s SIM countdown (backend's scheduler handles RoboCall escalation every 45s)
+        //   false → enable 60s SIM countdown (mobile handles escalation via SIM calls)
+        robocallSucceeded: roboCallSucceeded,
       });
     }, 3000);
   }, [contacts, user, severity, latitude, longitude, navigation, dispatch, createIncident, triggerEmergency, dispatchAlert]);
 
+  const handleImmediateHelp = useCallback(() => {
+    if (intervalRef.current) clearInterval(intervalRef.current);
+    VoiceCommandService.stopListening();
+    handleTimeout();
+  }, [handleTimeout]);
 
   const cancelCallbackRef = useRef(handleCancel);
   const timeoutCallbackRef = useRef(handleTimeout);
@@ -531,7 +575,7 @@ export default function CountdownScreen({ navigation, route }: any) {
           <View style={[StyleSheet.absoluteFillObject, styles.cancelledGrad]} />
         </View>
         <Animated.View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', opacity: fadeAnim }}>
-          <Text style={styles.cancelledIcon} allowFontScaling={true} maxFontSizeMultiplier={1.5}>\u2705</Text>
+          <Ionicons name="checkmark-circle" size={68} color={colors.success[500]} style={{ marginBottom: 16 }} />
           <Text style={styles.cancelledText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Marked as false alarm</Text>
         </Animated.View>
       </SafeAreaView>
@@ -649,32 +693,33 @@ export default function CountdownScreen({ navigation, route }: any) {
           Emergency alert will be sent automatically in {secondsLeft} second{secondsLeft !== 1 ? 's' : ''}
         </Text>
 
+        {/* I AM OK CANCEL Button */}
         <TouchableOpacity
           style={styles.cancelBtn}
           onPress={() => handleCancel('BUTTON')}
-          activeOpacity={0.85} accessibilityRole="button"
+          activeOpacity={0.85}
+          accessibilityRole="button"
+          accessibilityLabel="I am OK Cancel"
         >
+          <Ionicons name="checkmark-circle-outline" size={22} color={darkColors.text} style={{ marginRight: 8 }} />
           <Text style={styles.cancelBtnText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>I AM OK CANCEL</Text>
         </TouchableOpacity>
 
-        <Text style={styles.voiceHint} allowFontScaling={true} maxFontSizeMultiplier={1.5}>You can also say "I am OK" or "Cancel"</Text>
+        {/* HELP NEEDED Button */}
+        <TouchableOpacity
+          style={styles.helpNeededBtn}
+          onPress={handleImmediateHelp}
+          activeOpacity={0.85}
+          accessibilityRole="button"
+          accessibilityLabel="Help Needed"
+        >
+          <Ionicons name="alert-circle" size={22} color={darkColors.text} style={{ marginRight: 8 }} />
+          <Text style={styles.helpNeededBtnText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>HELP NEEDED</Text>
+        </TouchableOpacity>
 
-        {__DEV__ && (
-          <View style={styles.devSimRow}>
-            <TouchableOpacity
-              style={styles.devSimBtn}
-              onPress={() => VoiceCommandService.simulateSpeechInput('Cancel')} accessibilityRole="button"
-            >
-              <Text style={styles.devSimText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Simulate Cancel</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.devSimBtn, { borderColor: colors.danger[600] }]}
-              onPress={() => VoiceCommandService.simulateSpeechInput('SOS')} accessibilityRole="button"
-            >
-              <Text style={[styles.devSimText, { color: colors.danger[500] }]} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Simulate SOS</Text>
-            </TouchableOpacity>
-          </View>
-        )}
+        <Text style={styles.voiceHint} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+          You can also say "I am OK" or "Cancel"
+        </Text>
       </Animated.View>
     </SafeAreaView>
   );
@@ -689,11 +734,11 @@ const styles = StyleSheet.create({
   gradBottom: { bottom: 0, height: 400, backgroundColor: tints.dangerSubtle },
   gradCenter: { top: '30%', height: 300, backgroundColor: tints.dangerSubtle },
   warningLabel: {
-    color: colors.danger[300],
-    fontSize: 16,
-    fontWeight: 'bold',
+    color: colors.danger[400],
+    fontSize: 18,
+    fontWeight: '800',
     letterSpacing: 2,
-    marginBottom: 40,
+    marginBottom: 36,
     textAlign: 'center',
   },
   numberCircle: {
@@ -723,33 +768,62 @@ const styles = StyleSheet.create({
     color: darkColors.text,
   },
   subLabel: {
-    color: tints.dangerErrorBorder,
+    color: darkColors.textSecondary,
     fontSize: 16,
+    fontWeight: '500',
     textAlign: 'center',
-    marginBottom: 48,
+    marginBottom: 36,
     lineHeight: 24,
   },
   cancelBtn: {
-    backgroundColor: tints.whiteBorderStrong,
-    paddingVertical: 20,
-    paddingHorizontal: 48,
+    backgroundColor: darkColors.surfaceElevated,
+    borderWidth: 1.5,
+    borderColor: darkColors.border,
+    paddingVertical: 18,
+    paddingHorizontal: 32,
     borderRadius: 16,
-    marginBottom: 24,
-    shadowColor: darkColors.text,
+    marginBottom: 14,
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: colors.neutral[950],
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.15,
-    shadowRadius: 12,
-    elevation: 6,
+    shadowOpacity: 0.2,
+    shadowRadius: 10,
+    elevation: 4,
   },
   cancelBtnText: {
-    color: darkColors.background,
-    fontSize: 18,
+    color: darkColors.text,
+    fontSize: 17,
     fontWeight: 'bold',
     letterSpacing: 1,
   },
+  helpNeededBtn: {
+    backgroundColor: colors.danger[500],
+    paddingVertical: 18,
+    paddingHorizontal: 32,
+    borderRadius: 16,
+    marginBottom: 18,
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: colors.danger[500],
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.4,
+    shadowRadius: 12,
+    elevation: 6,
+  },
+  helpNeededBtnText: {
+    color: darkColors.text,
+    fontSize: 17,
+    fontWeight: '800',
+    letterSpacing: 1,
+  },
   voiceHint: {
-    color: tints.dangerErrorBorder,
-    fontSize: 13,
+    color: darkColors.textTertiary,
+    fontSize: 14,
     textAlign: 'center',
   },
   dispatchingIcon: {

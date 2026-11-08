@@ -128,9 +128,19 @@ export class VoiceCommandService {
 
     if (Voice) {
       try {
-        Voice.destroy().then(() => Voice.removeAllListeners());
+        Voice.stop()
+          .catch(() => {})
+          .finally(() => {
+            Voice.destroy()
+              .catch(() => {})
+              .finally(() => {
+                try {
+                  Voice.removeAllListeners();
+                } catch (_) {}
+              });
+          });
       } catch (e) {
-        console.warn('Failed to destroy native Voice listener:', e);
+        console.warn('Failed to stop/destroy native Voice listener:', e);
       }
     }
 

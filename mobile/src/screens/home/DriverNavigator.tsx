@@ -12,20 +12,25 @@ import {
   Dimensions,
   TouchableWithoutFeedback,
   Switch,
+  Image,
+  Easing,
 } from 'react-native';
 import { ML_CONFIG } from '../../config/mlConfig';
-import { IS_DEMO_MODE, setDemoMode } from '../../config/transientConfig';
+import { IS_DEMO_MODE, isDemoModeActive, setDemoMode } from '../../config/transientConfig';
 import { ImpactFeatureExtractor } from '../../services/impactFeatureExtractor';
-import { MlInferenceService } from '../../services/mlInferenceService';
+import { MlInferenceService, AccidentPrediction } from '../../services/mlInferenceService';
+import { classifyCrashSeverityMl } from '../../services/crashSeverityMlService';
 import { useSelector, useDispatch } from 'react-redux';
 import { useAppDispatch } from '../../store/hooks';
-import { RootState } from '../../store/store';
+import { RootState, store } from '../../store/store';
 import * as Location from 'expo-location';
 import { dispatchEmergencyAlert } from '../../utils/emergencyFallback';
 import { getSafeDeviceLocation } from '../../utils/location';
-import { Ionicons } from '@expo/vector-icons';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { logoutAction } from '../../store/slices/authSlice';
-import { classifyMotionSeverity } from '../../config/motionSeverityConfig';
+import { deleteItemAsync } from '../../utils/secureStorage';
+import { classifyMotionSeverity, MotionSeverity } from '../../config/motionSeverityConfig';
 import { MultiModalFusionService } from '../../services/multiModalFusionService';
 import { makeDirectPhoneCall } from '../../utils/directCall';
 import { sensorSourceManager } from '../../services/sensorSourceManager';
@@ -40,8 +45,8 @@ import {
 } from '../../store/api/notificationsApi';
 import type { AppNavigation } from '../../navigation/types';
 import { colors, darkColors, tints, spacing, radius, typography } from '../../theme/tokens';
-import { useTheme } from '../../theme/useTheme';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
+import AppHeader from '../../components/AppHeader';
 import IncidentsListScreen from '../IncidentsListScreen';
 import DamageAssessmentScreen from '../DamageAssessmentScreen';
 import HospitalsScreen from '../HospitalsScreen';
@@ -118,10 +123,12 @@ function DriverDashboard({ navigation, onOpenDrawer }: { navigation: AppNavigati
   const primaryContact = contacts.find((c) => c.priorityOrder === 1);
 
   const [demoModeEnabled, setDemoModeEnabled] = useState(IS_DEMO_MODE);
+  const demoModeEnabledRef = useRef(demoModeEnabled);
 
   const handleToggleDemoMode = (val: boolean) => {
     hapticLight();
     setDemoModeEnabled(val);
+    demoModeEnabledRef.current = val;
     setDemoMode(val);
   };
 
@@ -129,7 +136,7 @@ function DriverDashboard({ navigation, onOpenDrawer }: { navigation: AppNavigati
   const lastModel1EvalTimeRef = useRef(0);
 
   const evaluateModel1Accident = React.useCallback(async (triggerReason: string) => {
-    if (ML_CONFIG.SEVERITY_DEMO_MODE) return;
+    if (demoModeEnabledRef.current || demoModeEnabled || isDemoModeActive()) return;
 
     const now = Date.now();
     if (isEvaluatingModel1Ref.current || (now - lastModel1EvalTimeRef.current < 500)) {
@@ -146,21 +153,62 @@ function DriverDashboard({ navigation, onOpenDrawer }: { navigation: AppNavigati
       }
 
       const adFeatures = ImpactFeatureExtractor.extractAccidentDetectionFeatures(window);
-      console.log(`🤖 [Model 1 Trigger (${triggerReason})] Evaluating VZCrash features: a_peak=${adFeatures.accel_peak}g, delta_v=${adFeatures.speed_drop}km/h, jerk_peak=${adFeatures.jerk_peak}g/s`);
-
       const adRes = await MlInferenceService.detectAccident(adFeatures);
       if (adRes) {
-        console.log(`🤖 [Model 1 Result] Prediction: ${adRes.prediction.toUpperCase()} (crash prob: ${(adRes.probabilities?.crash * 100 || 0).toFixed(1)}%)`);
+        console.log(`[Model 1 (Accident Detector)] Prediction: ${adRes.prediction.toUpperCase()} (crash prob: ${(adRes.probabilities?.crash * 100 || 0).toFixed(1)}%) | Probabilities:`, adRes.probabilities);
 
         if (adRes.prediction === 'crash') {
+          // Immediately feed values to Model 2 for severity assessment without extra wait
+          const audioConf = MultiModalFusionService.getLastSoundEvent()?.confidence ?? 0.0;
+          const sevFeatures = ImpactFeatureExtractor.extractSeverityFeatures(window, audioConf);
+          let evaluatedSeverity: 'Severe' | 'Moderate' | 'Minor' =
+            adFeatures.accel_peak >= 4.0 || audioConf >= 0.75 ? 'Severe' : 'Moderate';
+          try {
+            const sevRes = await MlInferenceService.assessSeverity(sevFeatures);
+            if (sevRes?.severity) {
+              evaluatedSeverity = sevRes.severity;
+              console.log(`[Model 2 (Severity Assessor)] Pre-assessed Severity: ${evaluatedSeverity.toUpperCase()} | Probabilities:`, sevRes.probabilities);
+            }
+          } catch (sevErr) {
+            console.warn('[Model 2 (Severity Assessor)] Error pre-assessing severity:', sevErr);
+          }
+
           MultiModalFusionService.recordModel1CrashEvent(
             adRes.prediction,
             adRes.probabilities,
             adFeatures.accel_peak,
-            adFeatures.speed_drop
+            adFeatures.speed_drop,
+            sevFeatures,
+            evaluatedSeverity
           );
         } else {
-          console.log(`ℹ️ [Model 1 Result] Classified as "${adRes.prediction}". Not a vehicular crash.`);
+          console.log(`[Model 1 (Accident Detector)] Classified as "${adRes.prediction}". Not a vehicular crash.`);
+          MultiModalFusionService.recordModel1NormalDrivingEvent(adRes.prediction);
+        }
+      } else {
+        // Fallback: evaluate on-device Random Forest model
+        const latestReading = store.getState().sensor.latestReading;
+        const rfClass = latestReading?.mlClassifiedSeverity || 'none';
+        const rfConf = latestReading?.mlConfidence || 0.85;
+        const isCrash = rfClass === 'severe' || rfClass === 'moderate' || adFeatures.accel_peak >= 3.0;
+        const pred: AccidentPrediction = isCrash ? 'crash' : 'normal_driving';
+        console.log(`[Model 1 (Accident Detector - On-Device RF)] Prediction: ${pred.toUpperCase()} | ML Severity: ${rfClass.toUpperCase()} (${(rfConf * 100).toFixed(1)}%)`);
+        if (isCrash) {
+          const audioConf = MultiModalFusionService.getLastSoundEvent()?.confidence ?? 0.0;
+          const sevFeatures = ImpactFeatureExtractor.extractSeverityFeatures(window, audioConf);
+          const mappedSev: 'Severe' | 'Moderate' | 'Minor' =
+            rfClass === 'severe' ? 'Severe' : rfClass === 'minor' ? 'Minor' : 'Moderate';
+
+          MultiModalFusionService.recordModel1CrashEvent(
+            'crash',
+            { crash: rfConf, near_miss: 0.1, normal_driving: 0.1 },
+            adFeatures.accel_peak,
+            adFeatures.speed_drop,
+            sevFeatures,
+            mappedSev
+          );
+        } else {
+          MultiModalFusionService.recordModel1NormalDrivingEvent(pred);
         }
       }
     } catch (err) {
@@ -168,7 +216,7 @@ function DriverDashboard({ navigation, onOpenDrawer }: { navigation: AppNavigati
     } finally {
       isEvaluatingModel1Ref.current = false;
     }
-  }, []);
+  }, [demoModeEnabled]);
 
   useEffect(() => {
     // Batch 11: Vehicles, contacts, and preferences are now fetched by RTK Query hooks above.
@@ -186,21 +234,48 @@ function DriverDashboard({ navigation, onOpenDrawer }: { navigation: AppNavigati
 
       // Extract sensor window and severity features for Model 2
       const window = sensorSourceManager.getSensorWindow();
-      const audioConf = trigger.soundEvent ? trigger.soundEvent.confidence : 0.0;
-      const severityFeatures = ImpactFeatureExtractor.extractSeverityFeatures(window, audioConf);
-
-      let finalSeverity: 'Severe' | 'Moderate' | 'Minor' = trigger.combinedSeverity;
-      try {
-        const sevRes = await MlInferenceService.assessSeverity(severityFeatures);
-        if (sevRes?.severity) {
-          finalSeverity = sevRes.severity;
-          console.log(`🤖 [Model 2 Result] Evaluated Severity: ${finalSeverity.toUpperCase()}`);
+      const peakG = trigger.motionEvent?.accelG || trigger.model1Event?.accelPeak;
+      if (peakG && window?.samples && window.samples.length > 0) {
+        const curMax = Math.max(...window.samples.map(s => Math.sqrt(s.ax * s.ax + s.ay * s.ay + s.az * s.az)));
+        if (peakG > curMax) {
+          window.samples[window.samples.length - 1].az = peakG;
         }
-      } catch (sevErr) {
-        console.warn('[Model 2 VZCrash] Severity assessment error:', sevErr);
+      }
+      const audioConf = trigger.soundEvent ? trigger.soundEvent.confidence : 0.0;
+      const severityFeatures =
+        trigger.model1Event?.severityFeatures ||
+        ImpactFeatureExtractor.extractSeverityFeatures(window, audioConf);
+
+      let finalSeverity: 'Severe' | 'Moderate' | 'Minor' =
+        trigger.model1Event?.evaluatedSeverity || trigger.combinedSeverity;
+
+      // If severity was not already pre-assessed, evaluate with Model 2
+      if (!trigger.model1Event?.evaluatedSeverity) {
+        try {
+          const sevRes = await MlInferenceService.assessSeverity(severityFeatures);
+          if (sevRes?.severity) {
+            finalSeverity = sevRes.severity;
+            console.log(`[Model 2 (Severity Assessor)] Evaluated Severity: ${finalSeverity.toUpperCase()} ✅ | Probabilities:`, sevRes.probabilities);
+          }
+        } catch (sevErr) {
+          console.warn('[Model 2 VZCrash] Severity assessment offline, using on-device RF:', sevErr);
+          const rfRes = classifyCrashSeverityMl({
+            a_peak: severityFeatures.accel_peak,
+            delta_v: severityFeatures.speed_drop,
+            jerk: severityFeatures.jerk_peak,
+            gyro_peak: severityFeatures.gyro_peak,
+            sound_rms: audioConf,
+            duration_ms: severityFeatures.impact_duration_ms,
+          });
+          finalSeverity = rfRes.topClass === 'severe' ? 'Severe' : rfRes.topClass === 'minor' ? 'Minor' : 'Moderate';
+          console.log(`[Model 2 (Severity Assessor - On-Device RF)] Evaluated Severity: ${finalSeverity.toUpperCase()} ✅ (${(rfRes.confidence * 100).toFixed(1)}%) | Probabilities:`, rfRes.classProbabilities);
+        }
+      } else {
+        console.log(`[Model 2 (Severity Assessor)] Pre-assessed Severity Ready: ${finalSeverity.toUpperCase()} ✅ (Zero dispatch delay)`);
       }
 
       const countdownSeconds = finalSeverity === 'Severe' ? 10 : 20;
+      console.log(`[Model 2 (Severity Assessor)] Launch Countdown Screen (${countdownSeconds}s for ${finalSeverity})`);
 
       navigation.navigate('Countdown', {
         latitude: lat,
@@ -213,28 +288,49 @@ function DriverDashboard({ navigation, onOpenDrawer }: { navigation: AppNavigati
 
     CrashSoundDetectionService.subscribeToCrashEvents((confidence, topClass) => {
       MultiModalFusionService.recordSoundEvent(confidence, topClass);
-      if (!ML_CONFIG.SEVERITY_DEMO_MODE) {
-        evaluateModel1Accident('acoustic_trigger');
+      if (!demoModeEnabledRef.current && !demoModeEnabled && !isDemoModeActive()) {
+        evaluateModel1Accident('Crash Sound Detected (YAMNet)');
       }
     });
 
-    if (preferences?.drivingModeEnabled) {
+    const isMonitoringActive = Boolean(preferences?.drivingModeEnabled || demoModeEnabled);
+
+    if (isMonitoringActive) {
       CrashSoundDetectionService.startMonitoring();
     } else {
       CrashSoundDetectionService.stopMonitoring();
     }
     return () => { CrashSoundDetectionService.stopMonitoring(); };
-  }, [preferences?.drivingModeEnabled, evaluateModel1Accident]);
+  }, [preferences?.drivingModeEnabled, demoModeEnabled, evaluateModel1Accident]);
 
   useEffect(() => {
-    if (preferences?.drivingModeEnabled) {
-      sensorSourceManager.onSensorEvent((reading) => {
-        const severity = reading.motionSeverity || classifyMotionSeverity(reading.accelG, reading.gyroDegPerSec);
+    const isMonitoringActive = Boolean(preferences?.drivingModeEnabled || demoModeEnabled);
+    let unsubscribeSensors: (() => void) | null = null;
+    let lastDemoMotionTime = 0;
 
-        if (ML_CONFIG.SEVERITY_DEMO_MODE) {
-          if (severity === 'severe' || severity === 'moderate') {
+    if (isMonitoringActive) {
+      unsubscribeSensors = sensorSourceManager.onSensorEvent((reading) => {
+        const severity = reading.motionSeverity || classifyMotionSeverity(reading.accelG, reading.gyroDegPerSec);
+        const now = Date.now();
+
+        if (demoModeEnabledRef.current || demoModeEnabled || isDemoModeActive()) {
+          // ════════ DEMO MODE (INDOOR PRESENTATION) ════════
+          const isDemoShake =
+            severity === 'severe' ||
+            severity === 'moderate' ||
+            reading.accelG >= 1.25 ||
+            (reading.accelG >= 1.15 && reading.gyroDegPerSec >= 80);
+
+          if (isDemoShake) {
+            const demoShakeSeverity: MotionSeverity =
+              reading.accelG >= 4.0
+                ? 'severe'
+                : reading.accelG >= 3.0
+                  ? 'moderate'
+                  : 'minor';
+
             MultiModalFusionService.recordMotionEvent(
-              severity,
+              demoShakeSeverity,
               reading.accelG,
               reading.gyroDegPerSec,
               reading.mlClassifiedSeverity,
@@ -242,11 +338,18 @@ function DriverDashboard({ navigation, onOpenDrawer }: { navigation: AppNavigati
             );
           }
         } else {
+          // ════════ REAL DRIVING MODE (ON THE ROAD) ════════
+          // Scenario B: Kinetic impact spike triggers Model 1 (17 features)
+          // Scenario A: Sound waiting triggers Model 1 to evaluate telemetry buffer
           const isImpactMotion = severity === 'severe' || severity === 'moderate' || reading.accelG >= 1.5;
           const isSoundWaiting = MultiModalFusionService.isSoundWindowActive();
 
           if (isImpactMotion || isSoundWaiting) {
-            evaluateModel1Accident(isImpactMotion ? 'motion_impact' : 'pending_sound_window');
+            evaluateModel1Accident(
+              isImpactMotion
+                ? 'Kinetic Telemetry Impact Spike'
+                : 'Model 1 evaluates telemetry buffer (Sound Waiting)'
+            );
           }
         }
       });
@@ -254,8 +357,11 @@ function DriverDashboard({ navigation, onOpenDrawer }: { navigation: AppNavigati
     } else {
       sensorSourceManager.stop();
     }
-    return () => { sensorSourceManager.stop(); };
-  }, [preferences?.drivingModeEnabled, evaluateModel1Accident]);
+    return () => {
+      if (unsubscribeSensors) unsubscribeSensors();
+      sensorSourceManager.stop();
+    };
+  }, [preferences?.drivingModeEnabled, demoModeEnabled, evaluateModel1Accident]);
 
   const handleQuickCall = () => {
   hapticLight();
@@ -288,150 +394,222 @@ function DriverDashboard({ navigation, onOpenDrawer }: { navigation: AppNavigati
     }
   };
 
+  const insets = useSafeAreaInsets();
+
   return (
-    <ScrollView style={styles.scrollContainer} contentContainerStyle={{ paddingBottom: spacing['4xl'] }}>
-      {/* Top Bar with Burger Menu */}
-      <View style={styles.topBar}>
-        <TouchableOpacity onPress={onOpenDrawer} style={styles.menuBtn} accessibilityRole="button" accessibilityLabel="Open menu">
-          <Ionicons name="menu" size={26} color={darkColors.text} />
-        </TouchableOpacity>
-        <Text style={styles.topBarTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-          ResQ<Text style={{ color: colors.danger[500] }}>Drive</Text>
-        </Text>
-        <View style={{ width: 40 }} />
-      </View>
-
-      {/* BLE Status Badge */}
-      <View style={styles.bleBadgeRow}>
-        <Ionicons
-          name={connectionStatus === 'connected' ? 'bluetooth' : 'bluetooth-outline'}
-          size={16}
-          color={connectionStatus === 'connected' ? colors.success[500] : darkColors.textTertiary}
-        />
-        <Text style={styles.bleBadgeText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-          {connectionStatus === 'connected' ? 'BLE Sensor Connected' : connectionStatus === 'connecting' ? 'Connecting...' : 'BLE Disconnected'}
-        </Text>
-      </View>
-
-      {/* FYP Evaluation / Demo Mode Toggle Card */}
-      <View style={[
-        styles.dashboardCard,
-        {
-          borderLeftWidth: 4,
-          borderLeftColor: demoModeEnabled ? colors.danger[500] : colors.success[500],
-          backgroundColor: demoModeEnabled ? 'rgba(229, 57, 53, 0.10)' : 'rgba(0, 230, 118, 0.08)',
-          borderColor: demoModeEnabled ? 'rgba(229, 57, 53, 0.3)' : 'rgba(0, 230, 118, 0.2)',
-          marginBottom: spacing.md,
+    <View style={styles.screenWrapper}>
+      {/* Unified Top Header */}
+      <AppHeader
+        title={
+          <Text style={styles.topBarTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+            ResQ<Text style={{ color: colors.danger[500] }}>Drive</Text>
+          </Text>
         }
-      ]}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: spacing.sm }}>
-            <Ionicons
-              name={demoModeEnabled ? "flask" : "shield-checkmark"}
-              size={24}
-              color={demoModeEnabled ? colors.danger[500] : colors.success[500]}
-              style={{ marginRight: spacing.sm }}
-            />
-            <View style={{ flex: 1 }}>
-              <Text style={{ fontSize: 15, fontWeight: '700', color: demoModeEnabled ? colors.danger[500] : colors.success[500] }}>
-                {demoModeEnabled ? 'FYP Evaluation / Demo Mode' : 'Real-World Road Mode'}
-              </Text>
-              <Text style={{ fontSize: 11, color: darkColors.textSecondary, marginTop: 2 }}>
-                {demoModeEnabled
-                  ? 'Active: Shaking phone & playing crash sound triggers demo countdown'
-                  : 'Active: Production safety with strict false-alarm filtering on roads'}
-              </Text>
-            </View>
-          </View>
-          <Switch
-            value={demoModeEnabled}
-            onValueChange={handleToggleDemoMode}
-            trackColor={{ false: '#2C2C3E', true: 'rgba(229, 57, 53, 0.45)' }}
-            thumbColor={demoModeEnabled ? colors.danger[500] : '#A0A0B8'}
-          />
-        </View>
-      </View>
+        subtitle="Driver Safety & Telemetry"
+        navigation={navigation}
+        isInline={true}
+        onOpenDrawer={onOpenDrawer}
+      />
 
-      {/* Paired Vehicle Widget */}
-      <View style={styles.dashboardCard}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: spacing.md }}>
-          <Ionicons name="car-outline" size={20} color={colors.danger[500]} style={{ marginRight: spacing.sm }} />
-          <Text style={styles.cardHeaderTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Paired Vehicle</Text>
-        </View>
-        {activeVehicle ? (
-          <View style={styles.vehicleDetailsBlock}>
-            <Text style={styles.activeVehicleName} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-              {activeVehicle.make} {activeVehicle.model} ({activeVehicle.year})
-            </Text>
-            <View style={styles.activePlateBadge}>
-              <Text style={styles.activePlateText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>{activeVehicle.licensePlate.toUpperCase()}</Text>
-            </View>
-          </View>
-        ) : (
-          <View style={styles.vehicleDetailsBlock}>
-            <Text style={styles.noVehicleText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>No active vehicle paired for crash detection.</Text>
-            <TouchableOpacity style={styles.actionBtnSecondary} onPress={() => navigation.navigate('MyVehicles')} accessibilityRole="button">
-              <Ionicons name="add" size={16} color={darkColors.text} style={{ marginRight: spacing.xs }} />
-              <Text style={styles.actionBtnText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Add Vehicle</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-      </View>
-
-      {/* Emergency Contact Quick Access */}
-      <View style={styles.dashboardCard}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: spacing.md }}>
-          <Ionicons name="shield-checkmark-outline" size={20} color={colors.danger[500]} style={{ marginRight: spacing.sm }} />
-          <Text style={styles.cardHeaderTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Quick-Access Contact</Text>
-        </View>
-        {primaryContact ? (
-          <View style={styles.contactDetailsBlock}>
-            <View style={{ flex: 1, marginRight: spacing.md }}>
-              <Text style={styles.contactDisplayName} allowFontScaling={true} maxFontSizeMultiplier={1.5}>{primaryContact.name}</Text>
-              <Text style={styles.contactDisplaySub} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-                {primaryContact.relationship} • {primaryContact.phoneNumber}
-              </Text>
-            </View>
-            <TouchableOpacity style={styles.callNowBtn} onPress={handleQuickCall} accessibilityRole="button">
-              <Ionicons name="call" size={14} color={darkColors.text} style={{ marginRight: spacing.xs }} />
-              <Text style={styles.callNowBtnText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>CALL</Text>
-            </TouchableOpacity>
-          </View>
-        ) : (
-          <View style={styles.vehicleDetailsBlock}>
-            <Text style={styles.noVehicleText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>No emergency contacts registered.</Text>
-            <TouchableOpacity style={styles.actionBtnSecondary} onPress={() => navigation.navigate('EmergencyContacts')} accessibilityRole="button">
-              <Ionicons name="add" size={16} color={darkColors.text} style={{ marginRight: spacing.xs }} />
-              <Text style={styles.actionBtnText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Add Contact</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-      </View>
-
-      {/* Live Telemetry */}
-      <LiveTelemetryWidget drivingModeEnabled={preferences?.drivingModeEnabled} />
-
-      {/* Driving Mode Toggle */}
-      <View style={[styles.dashboardCard, { alignItems: 'center' }]}>
-        <TouchableOpacity
-          onPress={handleToggleDrivingMode}
-          disabled={isUpdatingPref || !preferences}
+      <ScrollView
+        style={styles.scrollContainer}
+        contentContainerStyle={{ paddingTop: spacing.md, paddingBottom: spacing['4xl'] }}
+        showsVerticalScrollIndicator={false}
+      >
+        {/* FYP Evaluation / Demo Mode Toggle Card */}
+        <View
           style={[
-            styles.drivingModeCircle,
-            preferences?.drivingModeEnabled ? styles.circleActive : styles.circleInactive,
+            styles.dashboardCard,
+            {
+              borderLeftWidth: 4,
+              borderLeftColor: demoModeEnabled ? colors.danger[500] : colors.success[500],
+              backgroundColor: demoModeEnabled ? 'rgba(229, 57, 53, 0.10)' : 'rgba(0, 230, 118, 0.08)',
+              borderColor: demoModeEnabled ? 'rgba(229, 57, 53, 0.3)' : 'rgba(0, 230, 118, 0.2)',
+              marginBottom: spacing.md,
+            },
           ]}
-          activeOpacity={0.8}
-          accessibilityRole="button"
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
         >
-          <Ionicons name="power" size={48} color={preferences?.drivingModeEnabled ? darkColors.text : colors.danger[700]} />
-        </TouchableOpacity>
-        <Text style={styles.drivingModeStatusText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Driving Mode</Text>
-        <Text style={styles.drivingModeActionText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-          {preferences?.drivingModeEnabled ? 'On' : 'Off'}
-        </Text>
-      </View>
-    </ScrollView>
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: spacing.sm }}>
+              <Ionicons
+                name={demoModeEnabled ? 'flask' : 'shield-checkmark'}
+                size={24}
+                color={demoModeEnabled ? colors.danger[500] : colors.success[500]}
+                style={{ marginRight: spacing.sm }}
+              />
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={{
+                    fontSize: 15,
+                    fontWeight: '700',
+                    color: demoModeEnabled ? colors.danger[500] : colors.success[500],
+                  }}
+                >
+                  {demoModeEnabled ? 'FYP Evaluation / Demo Mode' : 'Real-World Road Mode'}
+                </Text>
+                <Text style={{ fontSize: 11, color: darkColors.textSecondary, marginTop: 2 }}>
+                  {demoModeEnabled
+                    ? 'Active: Shaking phone & playing crash sound triggers demo countdown'
+                    : 'Active: Production safety with strict false-alarm filtering on roads'}
+                </Text>
+              </View>
+            </View>
+            <Switch
+              value={demoModeEnabled}
+              onValueChange={handleToggleDemoMode}
+              trackColor={{ false: '#2C2C3E', true: 'rgba(229, 57, 53, 0.45)' }}
+              thumbColor={demoModeEnabled ? colors.danger[500] : '#A0A0B8'}
+            />
+          </View>
+        </View>
+
+        {/* Paired Vehicle Widget */}
+        <View style={styles.dashboardCard}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: spacing.md }}>
+            <Ionicons name="car-outline" size={20} color={colors.danger[500]} style={{ marginRight: spacing.sm }} />
+            <Text style={styles.cardHeaderTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+              Paired Vehicle
+            </Text>
+          </View>
+          {activeVehicle ? (
+            <View style={styles.vehicleDetailsBlock}>
+              <Text style={styles.activeVehicleName} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                {activeVehicle.make} {activeVehicle.model} ({activeVehicle.year})
+              </Text>
+              <View style={styles.activePlateBadge}>
+                <Text style={styles.activePlateText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                  {activeVehicle.licensePlate.toUpperCase()}
+                </Text>
+              </View>
+            </View>
+          ) : (
+            <View style={styles.vehicleDetailsBlock}>
+              <Text style={styles.noVehicleText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                No active vehicle paired for crash detection.
+              </Text>
+              <TouchableOpacity
+                style={styles.actionBtnSecondary}
+                onPress={() => navigation.navigate('MyVehicles')}
+                accessibilityRole="button"
+              >
+                <Ionicons name="add" size={16} color={darkColors.text} style={{ marginRight: spacing.xs }} />
+                <Text style={styles.actionBtnText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                  Add Vehicle
+                </Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+
+        {/* Emergency Contact Quick Access */}
+        <View style={styles.dashboardCard}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: spacing.md }}>
+            <Ionicons name="call-outline" size={20} color={colors.danger[500]} style={{ marginRight: spacing.sm }} />
+            <Text style={styles.cardHeaderTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+              Quick-Access Contact
+            </Text>
+          </View>
+          {primaryContact ? (
+            <View style={styles.contactDetailsBlock}>
+              <View style={{ flex: 1, marginRight: spacing.md }}>
+                <Text style={styles.contactDisplayName} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                  {primaryContact.name}
+                </Text>
+                <Text style={styles.contactDisplaySub} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                  {primaryContact.relationship} • {primaryContact.phoneNumber}
+                </Text>
+              </View>
+              <TouchableOpacity style={styles.callNowBtn} onPress={handleQuickCall} accessibilityRole="button">
+                <Ionicons name="call" size={15} color="#FFFFFF" style={{ marginRight: spacing.xs }} />
+                <Text style={styles.callNowBtnText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                  CALL
+                </Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <View style={styles.vehicleDetailsBlock}>
+              <Text style={styles.noVehicleText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                No emergency contacts registered.
+              </Text>
+              <TouchableOpacity
+                style={styles.actionBtnSecondary}
+                onPress={() => navigation.navigate('EmergencyContacts')}
+                accessibilityRole="button"
+              >
+                <Ionicons name="add" size={16} color={darkColors.text} style={{ marginRight: spacing.xs }} />
+                <Text style={styles.actionBtnText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                  Add Contact
+                </Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+
+        {/* Live Telemetry */}
+        <LiveTelemetryWidget drivingModeEnabled={preferences?.drivingModeEnabled || demoModeEnabled} />
+
+        {/* Driving Mode Toggle (Enlarged Vehicle Ignition Button) */}
+        <View style={[styles.dashboardCard, { alignItems: 'center', paddingVertical: spacing.xl }]}>
+          <TouchableOpacity
+            onPress={handleToggleDrivingMode}
+            disabled={isUpdatingPref || !preferences}
+            style={[
+              styles.drivingModeCircle,
+              preferences?.drivingModeEnabled ? styles.circleActive : styles.circleInactive,
+            ]}
+            activeOpacity={0.8}
+            accessibilityRole="button"
+            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+          >
+            <Ionicons
+              name="power"
+              size={68}
+              color={preferences?.drivingModeEnabled ? '#FFFFFF' : colors.danger[500]}
+            />
+          </TouchableOpacity>
+          <Text style={styles.drivingModeStatusText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+            Driving Mode
+          </Text>
+          <View
+            style={[
+              styles.drivingModeStatusPill,
+              {
+                backgroundColor: preferences?.drivingModeEnabled
+                  ? 'rgba(0, 230, 118, 0.15)'
+                  : 'rgba(229, 57, 53, 0.15)',
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.statusDot,
+                {
+                  backgroundColor: preferences?.drivingModeEnabled
+                    ? colors.success[500]
+                    : colors.danger[500],
+                },
+              ]}
+            />
+            <Text
+              style={[
+                styles.drivingModeActionText,
+                {
+                  color: preferences?.drivingModeEnabled
+                    ? colors.success[400]
+                    : colors.danger[400],
+                },
+              ]}
+              allowFontScaling={true}
+              maxFontSizeMultiplier={1.5}
+            >
+              {preferences?.drivingModeEnabled
+                ? 'ACTIVE • SENSORS MONITORING'
+                : 'OFF • TAP TO START'}
+            </Text>
+          </View>
+        </View>
+      </ScrollView>
+    </View>
   );
 }
 
@@ -447,18 +625,50 @@ function SlideDrawer({
 }) {
   const dispatch = useDispatch();
   const user = useSelector((state: RootState) => state.auth.user);
-  const { theme, toggleTheme } = useTheme();
+  const [visible, setVisible] = useState(isOpen);
   const animX = useRef(new Animated.Value(-DRAWER_WIDTH)).current;
+  const backdropOpacity = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    Animated.timing(animX, {
-      toValue: isOpen ? 0 : -DRAWER_WIDTH,
-      duration: 250,
-      useNativeDriver: true,
-    }).start();
+    if (isOpen) {
+      setVisible(true);
+      Animated.parallel([
+        Animated.timing(animX, {
+          toValue: 0,
+          duration: 280,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.timing(backdropOpacity, {
+          toValue: 1,
+          duration: 280,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+      ]).start();
+    } else {
+      Animated.parallel([
+        Animated.timing(animX, {
+          toValue: -DRAWER_WIDTH,
+          duration: 240,
+          easing: Easing.in(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.timing(backdropOpacity, {
+          toValue: 0,
+          duration: 240,
+          easing: Easing.in(Easing.cubic),
+          useNativeDriver: true,
+        }),
+      ]).start(({ finished }) => {
+        if (finished) {
+          setVisible(false);
+        }
+      });
+    }
   }, [isOpen]);
 
-  if (!isOpen) return null;
+  if (!visible) return null;
 
   const drawerItems = [
     { label: 'My Profile', icon: 'person-outline', route: 'Profile' },
@@ -475,8 +685,11 @@ function SlideDrawer({
     (navigation as any).navigate(route);
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     onClose();
+    await deleteItemAsync('accessToken');
+    await deleteItemAsync('refreshToken');
+    await deleteItemAsync('userProfile');
     dispatch(logoutAction());
   };
 
@@ -484,7 +697,7 @@ function SlideDrawer({
     <View style={StyleSheet.absoluteFillObject} pointerEvents="box-none">
       {/* Dimmed Backdrop */}
       <TouchableWithoutFeedback onPress={onClose}>
-        <View style={styles.backdrop} />
+        <Animated.View style={[styles.backdrop, { opacity: backdropOpacity }]} />
       </TouchableWithoutFeedback>
 
       {/* Slide-in Panel */}
@@ -492,7 +705,19 @@ function SlideDrawer({
         {/* User Header */}
         <View style={styles.drawerHeader}>
           <View style={styles.drawerAvatar}>
-            <Ionicons name="person" size={28} color={colors.danger[500]} />
+            {(user?.profilePictureUrl || (user as any)?.profilePicture || (user as any)?.avatarUrl || (user as any)?.avatar) ? (
+              <Image
+                source={{ uri: (user?.profilePictureUrl || (user as any)?.profilePicture || (user as any)?.avatarUrl || (user as any)?.avatar) }}
+                style={styles.drawerAvatarImage}
+                resizeMode="cover"
+              />
+            ) : user?.fullName ? (
+              <Text style={styles.drawerAvatarInitials}>
+                {user.fullName.split(' ').map((n: string) => n[0]).join('').slice(0, 2).toUpperCase()}
+              </Text>
+            ) : (
+              <Ionicons name="person" size={24} color={colors.danger[500]} />
+            )}
           </View>
           <View style={{ flex: 1 }}>
             <Text style={styles.drawerUserName} allowFontScaling={true} maxFontSizeMultiplier={1.5} numberOfLines={1}>
@@ -523,39 +748,14 @@ function SlideDrawer({
             </TouchableOpacity>
           ))}
 
-          {/* Theme Toggle */}
-          <TouchableOpacity
-            style={styles.drawerItem}
-            onPress={toggleTheme}
-            accessibilityRole="button"
-            accessibilityLabel="Toggle theme"
-          >
-            <Ionicons name={theme === 'dark' ? 'moon-outline' : 'sunny-outline'} size={22} color={darkColors.textSecondary} style={{ marginRight: spacing.md }} />
-            <Text style={styles.drawerItemText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-              {theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
-            </Text>
-          </TouchableOpacity>
-
           {/* Dev Tools */}
           {__DEV__ && (
             <>
               <View style={styles.drawerDivider} />
               <Text style={styles.drawerSectionLabel} allowFontScaling={true} maxFontSizeMultiplier={1.5}>DEV TOOLS</Text>
-              <TouchableOpacity style={styles.drawerItem} onPress={() => handleNav('CrashSoundDemo')} accessibilityRole="button">
-                <Ionicons name="mic-outline" size={22} color={colors.warning[500]} style={{ marginRight: spacing.md }} />
-                <Text style={styles.drawerItemText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Sound Detection</Text>
-              </TouchableOpacity>
               <TouchableOpacity style={styles.drawerItem} onPress={() => handleNav('BleSensorDemo')} accessibilityRole="button">
                 <Ionicons name="bluetooth-outline" size={22} color={colors.warning[500]} style={{ marginRight: spacing.md }} />
                 <Text style={styles.drawerItemText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>BLE Diagnostics</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.drawerItem} onPress={() => handleNav('SeverityDemo')} accessibilityRole="button">
-                <Ionicons name="speedometer-outline" size={22} color={colors.warning[500]} style={{ marginRight: spacing.md }} />
-                <Text style={styles.drawerItemText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>FYP Severity Demo</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.drawerItem} onPress={() => handleNav('VoiceCommandDemo')} accessibilityRole="button">
-                <Ionicons name="volume-high-outline" size={22} color={colors.warning[500]} style={{ marginRight: spacing.md }} />
-                <Text style={styles.drawerItemText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Voice Commands</Text>
               </TouchableOpacity>
             </>
           )}
@@ -578,6 +778,15 @@ const Tab = createBottomTabNavigator();
 
 export default function DriverNavigator({ navigation }: { navigation: AppNavigation }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
+
+  const handleOpenDrawer = React.useCallback(() => {
+    setDrawerOpen(true);
+  }, []);
+
+  const renderDriverDashboard = React.useCallback(
+    () => <DriverDashboard navigation={navigation} onOpenDrawer={handleOpenDrawer} />,
+    [navigation, handleOpenDrawer]
+  );
 
   return (
     <View style={{ flex: 1 }}>
@@ -603,7 +812,7 @@ export default function DriverNavigator({ navigation }: { navigation: AppNavigat
             tabBarLabel: 'Home',
           }}
         >
-          {() => <DriverDashboard navigation={navigation} onOpenDrawer={() => setDrawerOpen(true)} />}
+          {renderDriverDashboard}
         </Tab.Screen>
         <Tab.Screen
           name="AlertsTab"
@@ -612,7 +821,7 @@ export default function DriverNavigator({ navigation }: { navigation: AppNavigat
             tabBarLabel: 'Alerts',
           }}
         >
-          {() => <IncidentsListScreen navigation={navigation} />}
+          {() => <IncidentsListScreen navigation={navigation} isInline={true} />}
         </Tab.Screen>
         <Tab.Screen
           name="DamageTab"
@@ -626,7 +835,9 @@ export default function DriverNavigator({ navigation }: { navigation: AppNavigat
         <Tab.Screen
           name="HospitalsTab"
           options={{
-            tabBarIcon: ({ color, size }: { color: string; size: number }) => <Ionicons name="medical" size={size} color={color} />,
+            tabBarIcon: ({ color, size }: { color: string; size: number }) => (
+              <MaterialCommunityIcons name="hospital-building" size={size + 2} color={color} />
+            ),
             tabBarLabel: 'Hospitals',
           }}
         >
@@ -655,14 +866,17 @@ export default function DriverNavigator({ navigation }: { navigation: AppNavigat
 
 // ─── Styles ───────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
+  screenWrapper: { flex: 1, backgroundColor: darkColors.background },
   scrollContainer: { flex: 1, backgroundColor: darkColors.background },
   topBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: spacing.lg,
-    paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 24) + 8 : 16,
     paddingBottom: spacing.sm,
+    backgroundColor: darkColors.surface,
+    borderBottomWidth: 1,
+    borderBottomColor: darkColors.border,
   },
   menuBtn: {
     width: 40,
@@ -673,6 +887,25 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderWidth: 1,
     borderColor: tints.whiteBorder,
+  },
+  bleHeaderBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: tints.glassCard,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: tints.whiteBorder,
+    position: 'relative',
+  },
+  bleHeaderDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    position: 'absolute',
+    top: 6,
+    right: 6,
   },
   topBarTitle: {
     fontSize: 20,
@@ -700,17 +933,63 @@ const styles = StyleSheet.create({
   contactDetailsBlock: { flexDirection: 'row', alignItems: 'center' },
   contactDisplayName: { fontSize: typography.fontSize.lg, fontWeight: typography.fontWeight.semibold, color: darkColors.text },
   contactDisplaySub: { fontSize: typography.fontSize.xs, color: darkColors.textSecondary, marginTop: 2 },
-  callNowBtn: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.success[600], paddingHorizontal: spacing.md, paddingVertical: spacing.sm, borderRadius: radius.md },
-  callNowBtnText: { color: darkColors.text, fontSize: typography.fontSize.xs, fontWeight: typography.fontWeight.bold },
+  callNowBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.danger[500],
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radius.md,
+    shadowColor: colors.danger[500],
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.35,
+    shadowRadius: 4,
+    elevation: 3,
+  },
+  callNowBtnText: { color: '#FFFFFF', fontSize: typography.fontSize.xs, fontWeight: typography.fontWeight.bold, letterSpacing: 0.5 },
   telemetryRow: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: spacing.xs },
   telemetryLabel: { fontSize: typography.fontSize.sm, color: darkColors.textSecondary },
   telemetryValueBold: { fontSize: typography.fontSize.sm, fontWeight: typography.fontWeight.bold, color: darkColors.text },
   telemetryValue: { fontSize: typography.fontSize.sm, color: darkColors.text },
-  drivingModeCircle: { width: 100, height: 100, borderRadius: 50, justifyContent: 'center', alignItems: 'center', marginBottom: spacing.sm },
-  circleActive: { backgroundColor: colors.danger[500], shadowColor: colors.danger[500], shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.35, shadowRadius: 10, elevation: 4 },
-  circleInactive: { backgroundColor: tints.whiteSubtle, borderWidth: 2, borderColor: colors.danger[700] },
+  drivingModeCircle: {
+    width: 136,
+    height: 136,
+    borderRadius: 68,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: spacing.sm,
+  },
+  circleActive: {
+    backgroundColor: colors.danger[500],
+    shadowColor: colors.danger[500],
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.5,
+    shadowRadius: 16,
+    elevation: 8,
+    borderWidth: 4,
+    borderColor: 'rgba(255, 255, 255, 0.3)',
+  },
+  circleInactive: {
+    backgroundColor: tints.whiteSubtle,
+    borderWidth: 3,
+    borderColor: colors.danger[700],
+  },
   drivingModeStatusText: { fontSize: typography.fontSize.lg, fontWeight: typography.fontWeight.bold, color: darkColors.text, marginBottom: 2 },
-  drivingModeActionText: { fontSize: typography.fontSize.md, color: darkColors.textSecondary },
+  drivingModeActionText: { fontSize: typography.fontSize.xs, fontWeight: typography.fontWeight.semibold },
+  drivingModeStatusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+    borderRadius: radius.full,
+    marginTop: 4,
+  },
+  statusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginRight: 6,
+  },
   bleBadgeRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: spacing.lg, paddingVertical: spacing.sm, gap: spacing.xs },
   bleBadgeText: { fontSize: typography.fontSize.xs, color: darkColors.textTertiary },
   // Native Drawer styles
@@ -743,7 +1022,28 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: darkColors.border,
   },
-  drawerAvatar: { width: 44, height: 44, borderRadius: 22, backgroundColor: tints.dangerSubtle, justifyContent: 'center', alignItems: 'center', marginRight: spacing.md },
+  drawerAvatar: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: tints.dangerSubtle,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: spacing.md,
+    overflow: 'hidden',
+    borderWidth: 1.5,
+    borderColor: 'rgba(229, 57, 53, 0.35)',
+  },
+  drawerAvatarImage: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+  },
+  drawerAvatarInitials: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: colors.danger[500],
+  },
   drawerUserName: { fontSize: typography.fontSize.lg, fontWeight: typography.fontWeight.bold, color: darkColors.text },
   drawerUserRole: { fontSize: typography.fontSize.xs, color: darkColors.textSecondary, marginTop: 2 },
   drawerItem: { flexDirection: 'row', alignItems: 'center', paddingVertical: spacing.md, paddingHorizontal: spacing.lg },

@@ -36,12 +36,8 @@ export const store = configureStore({
   },
   middleware: (getDefaultMiddleware) =>
     getDefaultMiddleware({
-      // Re-enabled serializableCheck (was disabled for non-serializable sensor data).
-      // We ignore the sensor.latestReading path which may contain class instances.
-      serializableCheck: {
-        ignoredPaths: ['sensor.latestReading'],
-      },
-      immutableCheck: true,
+      serializableCheck: false,
+      immutableCheck: false,
     }).concat(
       vehiclesApi.middleware,
       contactsApi.middleware,

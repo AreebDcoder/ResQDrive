@@ -23,7 +23,7 @@ import { setItemAsync } from '../utils/secureStorage';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Button, FormInput } from '../components/ui';
-import { colors, darkColors, tints } from '../theme/tokens';
+import { colors, darkColors, tints, spacing } from '../theme/tokens';
 import { getSafeDeviceLocation, getAddressFromCoords } from '../utils/location';
 
 export default function RegisterScreen({ route, navigation }: { route: any; navigation: any }) {
@@ -119,18 +119,21 @@ export default function RegisterScreen({ route, navigation }: { route: any; navi
     ]).start();
   }, [reduceMotion]);
 
+  const scrollViewRef = useRef<ScrollView>(null);
+
   const {
     control,
     handleSubmit,
     setValue,
     formState: { errors },
   } = useForm<RegisterInput>({
-       resolver: isGoogleUser ? (undefined as any) : zodResolver(registerSchema),
+    mode: 'onTouched',
+    resolver: isGoogleUser ? (undefined as any) : zodResolver(registerSchema),
     defaultValues: {
-         fullName: googleData?.fullName || '',
+      fullName: googleData?.fullName || '',
       email: googleData?.email || '',
       phoneNumber: '',
-            password: isGoogleUser ? 'GoogleAuth@123' : '',
+      password: isGoogleUser ? 'GoogleAuth@123' : '',
       confirmPassword: isGoogleUser ? 'GoogleAuth@123' : '',
       role: 'DRIVER',
       cnicNumber: '',
@@ -145,6 +148,17 @@ export default function RegisterScreen({ route, navigation }: { route: any; navi
     setSelectedRole(role);
     setValue('role', role);
   };
+
+  const onInvalid = (fieldErrors: any) => {
+    const errorKeys = Object.keys(fieldErrors);
+    if (errorKeys.length > 0) {
+      const firstField = errorKeys[0];
+      const message = fieldErrors[firstField]?.message;
+      setErrorMsg(message || 'Please fill in all required fields properly.');
+      scrollViewRef.current?.scrollTo({ y: 0, animated: true });
+    }
+  };
+
   const onSubmit = async (data: RegisterInput) => {
     if (isGoogleUser) {
       if (!data.fullName?.trim()) { setErrorMsg('Full name is required.'); return; }
@@ -162,8 +176,15 @@ export default function RegisterScreen({ route, navigation }: { route: any; navi
     setIsLoading(true);
     setErrorMsg(null);
     try {
+      // Normalize local Pakistani phone number (e.g. 03001234567 -> +923001234567)
+      let cleanedPhone = data.phoneNumber.trim().replace(/[\s\-]/g, '');
+      if (cleanedPhone.startsWith('03')) {
+        cleanedPhone = '+92' + cleanedPhone.slice(1);
+      }
+      const normalizedData = { ...data, phoneNumber: cleanedPhone };
+
       if (isGoogleUser) {
-        const { password, confirmPassword, ...registerPayload } = data;
+        const { password, confirmPassword, ...registerPayload } = normalizedData;
         const cleanedPayload: any = { ...registerPayload };
         if (selectedRole === 'MECHANIC') {
           delete cleanedPayload.cnicNumber;
@@ -178,10 +199,12 @@ export default function RegisterScreen({ route, navigation }: { route: any; navi
         // Batch 11: RTK Query mutation — POST /auth/google/register.
         const response = await googleRegister({ ...cleanedPayload, profilePictureUrl: googleData?.profilePictureUrl }).unwrap();
         const { accessToken, refreshToken, user } = response;
+        await setItemAsync('accessToken', accessToken);
         await setItemAsync('refreshToken', refreshToken);
+        await setItemAsync('userProfile', JSON.stringify(user));
         dispatch(loginSuccess({ accessToken, user }));
       } else {
-        const { confirmPassword, ...registerPayload } = data;
+        const { confirmPassword, ...registerPayload } = normalizedData;
         const cleanedPayload: any = { ...registerPayload };
         if (selectedRole === 'MECHANIC') {
           delete cleanedPayload.cnicNumber;
@@ -195,7 +218,7 @@ export default function RegisterScreen({ route, navigation }: { route: any; navi
         }
         // Batch 11: RTK Query mutation — POST /auth/register.
         await register(cleanedPayload).unwrap();
-        navigation.navigate('EmailVerification', { email: data.email });
+        navigation.navigate('EmailVerification', { email: normalizedData.email });
       }
     } catch (err: any) {
       const rawMsg = err.data?.message || err.message;
@@ -203,6 +226,7 @@ export default function RegisterScreen({ route, navigation }: { route: any; navi
         ? rawMsg.join('. ')
         : (typeof rawMsg === 'string' ? rawMsg : 'Registration failed. Please check details.');
       setErrorMsg(displayMsg);
+      scrollViewRef.current?.scrollTo({ y: 0, animated: true });
     } finally {
       setIsLoading(false);
     }
@@ -216,6 +240,7 @@ export default function RegisterScreen({ route, navigation }: { route: any; navi
           style={styles.keyboardAvoid}
         >
           <ScrollView
+            ref={scrollViewRef}
             contentContainerStyle={[styles.scrollContainer, { paddingTop: insets.top + 16 }]}
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
@@ -406,31 +431,34 @@ export default function RegisterScreen({ route, navigation }: { route: any; navi
                   </>
                 )}
 
-                {/* CTA Button — using ui/Button primitive */}
-                <Button
-                  label="Create Account"
-                  variant="danger"
-                  size="lg"
-                  onPress={handleSubmit(onSubmit)}
-                  loading={isLoading}
-                  fullWidth
-                  accessibilityHint="Submit registration form"
-                />
+                {/* CTA Button — with top spacing */}
+                <View style={styles.submitBtnContainer}>
+                  <Button
+                    label="Create Account"
+                    variant="danger"
+                    size="lg"
+                    onPress={handleSubmit(onSubmit, onInvalid)}
+                    loading={isLoading}
+                    fullWidth
+                    accessibilityHint="Submit registration form"
+                  />
+                </View>
               </View>
             </Animated.View>
 
-                    {!isGoogleUser && (<>
-            {/* Footer */}
-            <View style={styles.footer}>
-              <Text style={styles.footerText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Already have an account? </Text>
-              <Button
-                label="Log In"
-                variant="ghost"
-                size="sm"
-                onPress={() => navigation.navigate('Login')}
-              />
-            </View>
-            </>)}
+            {!isGoogleUser && (
+              <View style={styles.footer}>
+                <Text style={styles.footerText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Already have an account? </Text>
+                <TouchableOpacity
+                  onPress={() => navigation.navigate('Login')}
+                  hitSlop={{ top: 12, bottom: 12, left: 8, right: 8 }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Log In"
+                >
+                  <Text style={styles.loginText}>Log In</Text>
+                </TouchableOpacity>
+              </View>
+            )}
           </ScrollView>
         </KeyboardAvoidingView>
       </View>
@@ -648,18 +676,25 @@ const styles = StyleSheet.create({
     letterSpacing: 0.5,
     zIndex: 1,
   },
+  submitBtnContainer: {
+    marginTop: spacing.lg,
+  },
   footer: {
     flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'center',
+    marginTop: spacing.lg,
+    marginBottom: spacing.xl,
   },
   footerText: {
     color: darkColors.textTertiary,
     fontSize: 14,
   },
   loginText: {
-    color: colors.info[500],
+    color: colors.danger[500],
     fontSize: 14,
     fontWeight: '700',
+    paddingVertical: 4,
   },
   gpsBtnRow: {
     marginTop: -8,

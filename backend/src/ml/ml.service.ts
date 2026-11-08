@@ -40,10 +40,10 @@ export class MlService {
       });
       return response.data;
     } catch (err: any) {
-      if (err.response && err.response.status === 400) {
+      if (err.response && (err.response.status === 400 || err.response.status === 422)) {
         throw new BadRequestException(err.response.data?.detail || 'Invalid feature vector passed to accident model.');
       }
-      this.logger.error(`Failed to connect to FastAPI ML service at ${this.fastApiUrl}/ml/accident-detection: ${err.message}`);
+      this.logger.error(`Failed to connect to FastAPI ML service at ${this.fastApiUrl}/ml/accident-detection: ${err.message}${err.response?.data ? ' | ' + JSON.stringify(err.response.data) : ''}`);
       throw new ServiceUnavailableException('Accident detection inference service is temporarily unavailable.');
     }
   }
@@ -57,10 +57,10 @@ export class MlService {
       });
       return response.data;
     } catch (err: any) {
-      if (err.response && err.response.status === 400) {
+      if (err.response && (err.response.status === 400 || err.response.status === 422)) {
         throw new BadRequestException(err.response.data?.detail || 'Invalid feature vector passed to severity model.');
       }
-      this.logger.error(`Failed to connect to FastAPI ML service at ${this.fastApiUrl}/ml/severity: ${err.message}`);
+      this.logger.error(`Failed to connect to FastAPI ML service at ${this.fastApiUrl}/ml/severity: ${err.message}${err.response?.data ? ' | ' + JSON.stringify(err.response.data) : ''}`);
       throw new ServiceUnavailableException('Severity assessment inference service is temporarily unavailable.');
     }
   }

@@ -13,17 +13,36 @@ try {
 export class SensorSourceManager implements SensorFusionService {
   private callbacks: ((reading: SensorReading) => void)[] = [];
   private currentActiveService: SensorFusionService | null = null;
+  private activeServiceUnsubscribe: (() => void) | null = null;
   private storeUnsubscribe: (() => void) | null = null;
 
   // Background retry scan state
   private backgroundScanInterval: any = null;
 
-  onSensorEvent(callback: (reading: SensorReading) => void): void {
-    this.callbacks.push(callback);
-    // Bind to the current active service immediately
-    if (this.currentActiveService) {
-      this.currentActiveService.onSensorEvent(callback);
+  /**
+   * Internal single listener dispatch that protects against duplicate callback registration.
+   */
+  private handleReading = (reading: SensorReading) => {
+    for (const cb of this.callbacks) {
+      try {
+        cb(reading);
+      } catch (err) {
+        console.warn('[SensorSourceManager] Error in sensor event callback:', err);
+      }
     }
+  };
+
+  /**
+   * Register a subscriber callback. Returns an unsubscribe function.
+   * Subscriber callbacks are managed centrally here and NOT leaked into underlying hardware services.
+   */
+  onSensorEvent(callback: (reading: SensorReading) => void): (() => void) {
+    if (!this.callbacks.includes(callback)) {
+      this.callbacks.push(callback);
+    }
+    return () => {
+      this.callbacks = this.callbacks.filter((cb) => cb !== callback);
+    };
   }
 
   /**
@@ -51,15 +70,11 @@ export class SensorSourceManager implements SensorFusionService {
    */
   stop(): void {
     this.clearBackgroundScan();
-    
+    this.detachActiveService();
+
     if (this.storeUnsubscribe) {
       this.storeUnsubscribe();
       this.storeUnsubscribe = null;
-    }
-
-    if (this.currentActiveService) {
-      this.currentActiveService.stop();
-      this.currentActiveService = null;
     }
 
     store.dispatch(setConnectionStatus('disconnected'));
@@ -72,21 +87,29 @@ export class SensorSourceManager implements SensorFusionService {
     }
   }
 
+  private detachActiveService() {
+    if (this.activeServiceUnsubscribe) {
+      this.activeServiceUnsubscribe();
+      this.activeServiceUnsubscribe = null;
+    }
+    if (this.currentActiveService) {
+      this.currentActiveService.stop();
+      this.currentActiveService = null;
+    }
+  }
+
   /**
    * Switch the active sensor source to BLE hardware
    */
   private switchToBle() {
     this.clearBackgroundScan();
-    if (this.currentActiveService) {
-      this.currentActiveService.stop();
-    }
+    this.detachActiveService();
 
     store.dispatch(setActiveSource('ble'));
     
     this.currentActiveService = bleSensorFusionService;
-    
-    // Bind all registered callbacks to the new active service
-    this.callbacks.forEach(cb => bleSensorFusionService.onSensorEvent(cb));
+    const unsub = bleSensorFusionService.onSensorEvent(this.handleReading);
+    this.activeServiceUnsubscribe = typeof unsub === 'function' ? unsub : null;
     
     bleSensorFusionService.start();
   }
@@ -96,17 +119,14 @@ export class SensorSourceManager implements SensorFusionService {
    */
   private switchToPhone() {
     this.clearBackgroundScan();
-    if (this.currentActiveService) {
-      this.currentActiveService.stop();
-    }
+    this.detachActiveService();
 
     store.dispatch(setActiveSource('phone'));
     store.dispatch(setConnectionStatus('unavailable')); // Set status to show phone fallback indicator
 
     this.currentActiveService = phoneSensorFallbackService;
-
-    // Bind all callbacks to phone fallback service
-    this.callbacks.forEach(cb => phoneSensorFallbackService.onSensorEvent(cb));
+    const unsub = phoneSensorFallbackService.onSensorEvent(this.handleReading);
+    this.activeServiceUnsubscribe = typeof unsub === 'function' ? unsub : null;
 
     phoneSensorFallbackService.start();
   }

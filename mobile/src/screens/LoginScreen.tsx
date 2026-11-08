@@ -13,6 +13,7 @@ import {
   StatusBar,
   StyleSheet,
   Text,
+  TouchableOpacity,
   TouchableWithoutFeedback,
   View,
 } from 'react-native';
@@ -27,7 +28,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useToast } from '../components/ui/Toast';
 import { Button, FormInput } from '../components/ui';
-import { colors, darkColors, tints } from '../theme/tokens';
+import { colors, darkColors, tints, spacing } from '../theme/tokens';
 
 export default function LoginScreen({ navigation }: { navigation: any }) {
   const toast = useToast();
@@ -125,7 +126,9 @@ export default function LoginScreen({ navigation }: { navigation: any }) {
       const authData = await login(data).unwrap();
       const { accessToken, refreshToken, user } = authData;
 
+      await setItemAsync('accessToken', accessToken);
       await setItemAsync('refreshToken', refreshToken);
+      await setItemAsync('userProfile', JSON.stringify(user));
       // Cast to any: authApi.User is missing isActive (present in authSlice.User).
       dispatch(loginSuccess({ accessToken, user: user as any }));
     } catch (err: any) {
@@ -176,11 +179,13 @@ export default function LoginScreen({ navigation }: { navigation: any }) {
     // which isn't part of the typed AuthResponse.
     const res = await googleAuth({ idToken }).unwrap() as any;
 
-         if (res?.accessToken) {
-        const { accessToken, refreshToken, user } = res;
-        await setItemAsync('refreshToken', refreshToken);
-        dispatch(loginSuccess({ accessToken, user: user as any }));
-    } else if (res?.newUser) {
+     if (res?.accessToken) {
+       const { accessToken, refreshToken, user } = res;
+       await setItemAsync('accessToken', accessToken);
+       await setItemAsync('refreshToken', refreshToken);
+       await setItemAsync('userProfile', JSON.stringify(user));
+       dispatch(loginSuccess({ accessToken, user: user as any }));
+     } else if (res?.newUser) {
       navigation.navigate('Register', {
         googleData: {
           fullName: userInfo.data?.user?.name || '',
@@ -322,12 +327,14 @@ export default function LoginScreen({ navigation }: { navigation: any }) {
             {/* Footer */}
             <View style={styles.footer}>
               <Text style={styles.footerText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Don't have an account? </Text>
-              <Button
-                label="Sign Up"
-                variant="ghost"
-                size="sm"
+              <TouchableOpacity
                 onPress={() => navigation.navigate('Register')}
-              />
+                hitSlop={{ top: 12, bottom: 12, left: 8, right: 8 }}
+                accessibilityRole="button"
+                accessibilityLabel="Sign Up"
+              >
+                <Text style={styles.signupText}>Sign Up</Text>
+              </TouchableOpacity>
             </View>
           </ScrollView>
         </KeyboardAvoidingView>
@@ -569,15 +576,19 @@ const styles = StyleSheet.create({
   },
   footer: {
     flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'center',
+    marginTop: spacing.md,
+    marginBottom: spacing.xl,
   },
   footerText: {
     color: darkColors.textTertiary,
     fontSize: 14,
   },
   signupText: {
-    color: colors.info[500],
+    color: colors.danger[500],
     fontSize: 14,
     fontWeight: '700',
+    paddingVertical: 4,
   },
 });

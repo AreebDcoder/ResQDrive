@@ -14,7 +14,10 @@ import {
   ActivityIndicator,
   FlatList,
   Dimensions,
+  Platform,
+  StatusBar,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSelector } from 'react-redux';
 import { RootState } from '../store/store';
 import { Ionicons } from '@expo/vector-icons';
@@ -22,6 +25,7 @@ import * as ImagePicker from 'expo-image-picker';
 import api, { API_URL } from '../api/axios';
 import { useToast } from '../components/ui/Toast';
 import { ConfirmDialog } from '../components/ui';
+import AppHeader from '../components/AppHeader';
 import { colors, darkColors, tints } from '../theme/tokens';
 
 interface VehicleItem {
@@ -59,8 +63,9 @@ const PART_TAGS = [
   { tag: 'tire', label: 'Tires / Rims' },
 ];
 
-function DamageAssessmentScreen({ route, navigation, isInline }: any) {
+function DamageAssessmentScreen({ route, navigation, isInline, onOpenDrawer }: any) {
   const toast = useToast();
+  const insets = useSafeAreaInsets();
   const incidentId = route?.params?.incidentId;
   const vehicles = useSelector((state: RootState) => state.vehicles.list) as VehicleItem[];
 
@@ -133,8 +138,7 @@ function DamageAssessmentScreen({ route, navigation, isInline }: any) {
     const pickerOptions: ImagePicker.ImagePickerOptions = {
       mediaTypes: ImagePicker.MediaTypeOptions.Images,
       allowsEditing: true,
-      aspect: [4, 3],
-      quality: 0.8,
+      quality: 0.9,
     };
 
     if (useCamera) {
@@ -190,7 +194,9 @@ function DamageAssessmentScreen({ route, navigation, isInline }: any) {
       });
 
       setPrediction(response.data);
-      if (response.data?.id) {
+      if (response.data?.createdAssessmentIds && Array.isArray(response.data.createdAssessmentIds)) {
+        setCurrentSessionAssessmentIds((prev) => [...prev, ...response.data.createdAssessmentIds]);
+      } else if (response.data?.id) {
         setCurrentSessionAssessmentIds((prev) => [...prev, response.data.id]);
       }
     } catch (err: any) {
@@ -434,6 +440,18 @@ function DamageAssessmentScreen({ route, navigation, isInline }: any) {
 
             <View style={styles.resultsContainer}>
               <View style={styles.resultField}>
+                <Text style={styles.resultLabel} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Damaged Part</Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', flexShrink: 1, justifyContent: 'flex-end' }}>
+                  <Text style={[styles.resultValue, { flexShrink: 1, textAlign: 'right' }]} numberOfLines={1} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                    {prediction.detectedPartLabel || (prediction.partTag ? prediction.partTag.toUpperCase().replace('_', ' ') : 'VEHICLE BODY')}
+                  </Text>
+                  <View style={styles.aiBadge}>
+                    <Text style={styles.aiBadgeText}>AI DETECTED</Text>
+                  </View>
+                </View>
+              </View>
+
+              <View style={styles.resultField}>
                 <Text style={styles.resultLabel} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Damage Type</Text>
                 <Text style={styles.resultValue} allowFontScaling={true} maxFontSizeMultiplier={1.5}>{prediction.predictedDamageType.toUpperCase().replace('_', ' ')}</Text>
               </View>
@@ -457,6 +475,35 @@ function DamageAssessmentScreen({ route, navigation, isInline }: any) {
                 </View>
               )}
             </View>
+
+            {/* All Detected Damaged Panels Breakdown */}
+            {prediction.damagedParts && prediction.damagedParts.length > 1 && (
+              <View style={styles.multiPartContainer}>
+                <View style={styles.multiPartHeaderRow}>
+                  <Ionicons name="car-sport" size={18} color={colors.danger[500]} style={{ marginRight: 6 }} />
+                  <Text style={styles.multiPartHeaderText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                    ALL AFFECTED VEHICLE PANELS ({prediction.damagedParts.length})
+                  </Text>
+                </View>
+                {prediction.damagedParts.map((dp: any, idx: number) => (
+                  <View key={`${dp.part_tag}_${idx}`} style={styles.multiPartItemRow}>
+                    <View style={{ flex: 1, marginRight: 8 }}>
+                      <Text style={styles.multiPartItemTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                        {dp.part_label || dp.part_tag.toUpperCase().replace('_', ' ')}
+                      </Text>
+                      <Text style={styles.multiPartItemSubtitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                        {dp.damage_type.toUpperCase().replace('_', ' ')} • {Math.round(dp.confidence * 100)}%
+                      </Text>
+                    </View>
+                    <View style={[styles.severityBadge, { backgroundColor: getSeverityColor(dp.severity) }]}>
+                      <Text style={styles.severityBadgeText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
+                        {dp.severity.toUpperCase()}
+                      </Text>
+                    </View>
+                  </View>
+                ))}
+              </View>
+            )}
 
             <View>
               <TouchableOpacity
@@ -502,34 +549,24 @@ function DamageAssessmentScreen({ route, navigation, isInline }: any) {
             <Text style={styles.cardHeaderTitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Upload Damage Image</Text>
           </View>
           <Text style={styles.cardDescription} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-            Select the vehicle part tag, then capture/choose a photo of the damage.
+            Capture or choose a photo of the damage. AI will automatically detect the vehicle part and damage type.
           </Text>
 
-          {/* Part Tag selector */}
-          <View style={styles.dropdownContainer}>
-            <Text style={styles.dropdownLabel} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-              Select Damaged Part <Text style={{ color: colors.danger[500] }} allowFontScaling={true} maxFontSizeMultiplier={1.5}>* (Required)</Text>
-            </Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.vehicleScroll}>
-              {PART_TAGS.map((pt) => (
-                <TouchableOpacity
-                  key={pt.tag}
-                  style={[
-                    styles.vehicleChip,
-                    selectedPartTag === pt.tag && styles.vehicleChipActive,
-                  ]}
-                  onPress={() => setSelectedPartTag(pt.tag)} accessibilityRole="button"
-                >
-                  <Text style={[styles.vehicleChipText, selectedPartTag === pt.tag && styles.vehicleChipTextActive]} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-                    {pt.label}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
-          </View>
-
           {selectedImage ? (
-            <Image source={{ uri: selectedImage }} style={styles.previewImage} />
+            <View style={{ position: 'relative' }}>
+              <Image source={{ uri: selectedImage }} style={styles.previewImage} />
+              <TouchableOpacity
+                style={styles.removeImageBtn}
+                onPress={() => {
+                  setSelectedImage(null);
+                  setImageFile(null);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Remove photo"
+              >
+                <Ionicons name="close-circle" size={28} color={colors.danger[500]} />
+              </TouchableOpacity>
+            </View>
           ) : (
             <View style={styles.placeholderContainer}>
               <Ionicons name="image-outline" size={42} color={darkColors.textTertiary} style={{ marginBottom: 8 }} />
@@ -572,40 +609,50 @@ function DamageAssessmentScreen({ route, navigation, isInline }: any) {
             </TouchableOpacity>
           </View>
 
-          {/* User Photo Capture Guidance Tip */}
-          <View style={styles.photoTipCard}>
-            <Ionicons name="information-circle-outline" size={18} color={colors.warning[500]} style={{ marginRight: 8, marginTop: 2 }} />
-            <Text style={styles.photoTipText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-              <Text style={{ fontWeight: '700' }} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Tip:</Text> Include some recognizable part of the car (wheel, mirror, body shape) in frame, not just an extreme close-up of the damage.
-            </Text>
-          </View>
-
           {selectedImage && (
             <TouchableOpacity
-              style={[
-                styles.actionBtnPrimary,
-                !selectedPartTag && { opacity: 0.45, backgroundColor: tints.dangerMedium },
-              ]}
+              style={styles.actionBtnPrimary}
               onPress={handleAnalyze}
-              disabled={!selectedPartTag || isAnalyzing} accessibilityRole="button"
+              disabled={isAnalyzing} accessibilityRole="button"
             >
               <Ionicons name="hardware-chip-outline" size={20} color={darkColors.text} style={{ marginRight: 8 }} />
               <Text style={styles.actionBtnText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-                {!selectedPartTag ? 'Select Damaged Part Above First' : 'Analyze Damage'}
+                Analyze Vehicle Damage
               </Text>
             </TouchableOpacity>
           )}
         </View>
-
-        <Text style={styles.scopeNoticeText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
-          Note: Damage area localization has been evaluated and deferred to future releases due to insufficient COCO dataset limits.
-        </Text>
       </ScrollView>
     );
   };
 
   return (
     <View style={styles.container}>
+      {/* ── Unified Top Header ── */}
+      <AppHeader
+        title="Damage Assessment"
+        subtitle="AI vehicular impact analyzer"
+        navigation={navigation}
+        isInline={isInline}
+        onOpenDrawer={onOpenDrawer}
+        onBackPress={() => {
+          if (prediction || selectedImage || imageFile) {
+            setPrediction(null);
+            setSelectedImage(null);
+            setImageFile(null);
+            setSelectedPartTag(null);
+            setErrorMsg(null);
+            setIsCarRejection(false);
+          } else if (activeSegment !== 'new') {
+            setActiveSegment('new');
+          } else if (navigation?.canGoBack && navigation.canGoBack()) {
+            navigation.goBack();
+          } else if (navigation?.navigate) {
+            navigation.navigate('HomeTab');
+          }
+        }}
+      />
+
       {/* ── Segmented Controller ── */}
       <View style={styles.segmentedHeader}>
         <TouchableOpacity
@@ -736,6 +783,36 @@ function DamageAssessmentScreen({ route, navigation, isInline }: any) {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: darkColors.background },
+  screenHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingBottom: 12,
+    backgroundColor: darkColors.surface,
+    borderBottomWidth: 1,
+    borderBottomColor: darkColors.border,
+  },
+  backBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: tints.glassCard,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: 12,
+    borderWidth: 1,
+    borderColor: tints.whiteBorder,
+  },
+  screenHeaderTitle: {
+    fontSize: 20,
+    fontWeight: '800',
+    color: darkColors.text,
+  },
+  screenHeaderSub: {
+    fontSize: 12,
+    color: darkColors.textSecondary,
+    marginTop: 2,
+  },
   segmentedHeader: {
     flexDirection: 'row',
     backgroundColor: tints.glassCard,
@@ -854,8 +931,67 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: tints.whiteSubtle,
   },
-  resultLabel: { color: darkColors.textSecondary, fontSize: 14 },
+  resultLabel: { color: darkColors.textSecondary, fontSize: 14, marginRight: 8 },
   resultValue: { color: darkColors.text, fontSize: 15, fontWeight: '700' },
+  aiBadge: {
+    backgroundColor: 'rgba(16, 185, 129, 0.2)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+    marginLeft: 8,
+  },
+  aiBadgeText: {
+    color: '#10B981',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  removeImageBtn: {
+    position: 'absolute',
+    top: 8,
+    right: 8,
+    backgroundColor: 'rgba(0, 0, 0, 0.6)',
+    borderRadius: 14,
+  },
+  multiPartContainer: {
+    backgroundColor: tints.overlayLight,
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: tints.whiteBorder,
+    marginBottom: 16,
+  },
+  multiPartHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 10,
+    paddingBottom: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: tints.whiteSubtle,
+  },
+  multiPartHeaderText: {
+    color: darkColors.text,
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+  },
+  multiPartItemRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(255, 255, 255, 0.05)',
+  },
+  multiPartItemTitle: {
+    color: darkColors.text,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  multiPartItemSubtitle: {
+    color: darkColors.textTertiary,
+    fontSize: 11,
+    marginTop: 2,
+  },
   severityBadgeLarge: { paddingVertical: 4, paddingHorizontal: 12, borderRadius: 12 },
   severityBadgeText: { color: darkColors.text, fontSize: 11, fontWeight: '700' },
   scopeNoticeText: {

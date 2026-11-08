@@ -53,6 +53,19 @@ export class NotificationsService implements OnModuleInit {
   async registerDevice(userId: string, registerDto: RegisterDeviceDto) {
     const { fcmToken, platform } = registerDto;
 
+    // Deactivate older active tokens for this user on this platform to prevent duplicate push deliveries
+    await this.prisma.deviceToken.updateMany({
+      where: {
+        userId,
+        platform,
+        fcmToken: { not: fcmToken },
+        isActive: true,
+      },
+      data: {
+        isActive: false,
+      },
+    });
+
     // Upsert the device token for this user
     return this.prisma.deviceToken.upsert({
       where: {
@@ -227,9 +240,11 @@ export class NotificationsService implements OnModuleInit {
       return { success: false, reason: 'skipped_by_preference' };
     }
 
-    // 3. Find active FCM tokens
+    // 3. Find active FCM tokens (take the latest active token to prevent sending duplicate notifications to the same device)
     const devices = await this.prisma.deviceToken.findMany({
       where: { userId, isActive: true },
+      orderBy: { updatedAt: 'desc' },
+      take: 1,
     });
 
     if (devices.length === 0) {
@@ -247,7 +262,7 @@ export class NotificationsService implements OnModuleInit {
       return { success: false, reason: 'no_active_tokens' };
     }
 
-    const registrationTokens = devices.map((d) => d.fcmToken);
+    const registrationTokens = Array.from(new Set(devices.map((d) => d.fcmToken)));
 
     // Ensure metadata values are strings only (required by FCM data payload)
     const formattedMetadata: Record<string, string> = {

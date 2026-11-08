@@ -3,8 +3,9 @@ import React, { useEffect, useState, useRef } from 'react';
 import {
   AccessibilityInfo,
   View, Text, StyleSheet, TouchableOpacity, ActivityIndicator,
-  ScrollView, Linking, Alert, Platform, Animated,
+  ScrollView, Linking, Alert, Platform, Animated, StatusBar,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Location from 'expo-location';
 import { useDispatch, useSelector } from 'react-redux';
 import { RootState } from '../store/store';
@@ -16,6 +17,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { getCurrentServerUrl } from '../api/axios';
 import { useToast } from '../components/ui/Toast';
 import { ConfirmDialog } from '../components/ui';
+import AppHeader from '../components/AppHeader';
 import { colors, darkColors, tints } from '../theme/tokens';
 
 const POLL_INTERVAL_MS = 5000;
@@ -36,6 +38,7 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 export default function EmergencyNotificationScreen({ navigation }: { navigation: any }) {
+  const insets = useSafeAreaInsets();
   const toast = useToast();
   const dispatch = useDispatch<any>();
   const emergency = useSelector((state: RootState) => state.emergency);
@@ -284,12 +287,22 @@ export default function EmergencyNotificationScreen({ navigation }: { navigation
 
   return (
     <View style={styles.container}>
+      <StatusBar barStyle="light-content" backgroundColor={darkColors.background} />
+
       {/* Background gradient layers */}
       <View style={StyleSheet.absoluteFillObject}>
         <View style={[StyleSheet.absoluteFillObject, { backgroundColor: darkColors.background }]} />
         <View style={[StyleSheet.absoluteFillObject, styles.gradTop]} />
         <View style={[StyleSheet.absoluteFillObject, styles.gradBottom]} />
       </View>
+
+      {/* ── Unified Top Header ── */}
+      <AppHeader
+        title="Emergency Alert"
+        subtitle="Multi-channel automated escalation"
+        navigation={navigation}
+        isInline={false}
+      />
 
       <Animated.View
         style={{
@@ -300,7 +313,6 @@ export default function EmergencyNotificationScreen({ navigation }: { navigation
       >
         <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 40 }}>
           <View style={styles.glassCard}>
-            <Text style={styles.headerTitle} accessibilityRole="header" allowFontScaling={true} maxFontSizeMultiplier={1.5}>Emergency Alert</Text>
             <Text style={styles.headerSubtitle} allowFontScaling={true} maxFontSizeMultiplier={1.5}>
               Triggers multi-channel alerts (push, SMS, email, phone call) to your emergency contacts.
               Escalates every 30 seconds until someone acknowledges.
@@ -496,7 +508,34 @@ export default function EmergencyNotificationScreen({ navigation }: { navigation
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: darkColors.background },
-gradTop: { top: 0, height: 300, backgroundColor: tints.dangerSubtle },
+  screenHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 20,
+    paddingBottom: 16,
+    backgroundColor: darkColors.surfaceElevated,
+    borderBottomWidth: 1,
+    borderBottomColor: darkColors.border,
+    zIndex: 10,
+  },
+  backBtn: {
+    marginRight: 14,
+    padding: 6,
+    borderRadius: 8,
+    backgroundColor: darkColors.surface,
+  },
+  screenHeaderTitle: {
+    fontSize: 20,
+    fontWeight: '800',
+    color: darkColors.text,
+    letterSpacing: -0.3,
+  },
+  screenHeaderSub: {
+    fontSize: 12,
+    color: darkColors.textTertiary,
+    marginTop: 2,
+  },
+  gradTop: { top: 0, height: 300, backgroundColor: tints.dangerSubtle },
   gradBottom: { bottom: 0, height: 400, backgroundColor: tints.infoSubtle },
   glassCard: {
     backgroundColor: tints.glassCard,
