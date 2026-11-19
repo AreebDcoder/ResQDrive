@@ -31,7 +31,7 @@ interface LineItem {
   action: 'repair' | 'replace';
   laborCost: { min: number; max: number };
   partsCost: { min: number; max: number };
-  partsSource: 'gemini_ai' | 'fallback_default';
+  partsSource: 'groq_ai' | 'gemini_ai' | 'pakwheels_scrape' | 'olx_scrape' | 'fallback_default' | string;
   lineTotal: { min: number; max: number };
 }
 
@@ -283,15 +283,17 @@ const handleShareReport = async () => {
     // Helper to format source label for parts pricing transparency
     const getPartsSourceLabel = (source: string) => {
       switch (source) {
+        case 'groq_ai':
+          return 'Groq AI Market Intelligence';
+        case 'gemini_ai_fallback':
+        case 'gemini_ai':
+          return 'Gemini AI Market Estimate';
         case 'pakwheels_scrape':
         case 'pakwheels':
           return 'Live PakWheels AutoStore Listings';
         case 'olx_scrape':
         case 'olx':
           return 'Live OLX Pakistan Listings';
-        case 'gemini_ai_fallback':
-        case 'gemini_ai':
-          return 'Market Estimate (No Live Listings Found)';
         case 'fallback_default':
         default:
           return 'Generic Static Fallback Table';

@@ -154,10 +154,11 @@ export class RepairCostService {
         for (const uncached of uncachedItems) {
           const est = batchResult[uncached.partTag];
           if (est) {
+            const aiSource = est.source || 'ai_estimation';
             priceLookup[uncached.partTag] = {
               min: est.minPricePkr,
               max: est.maxPricePkr,
-              source: 'gemini_ai',
+              source: aiSource,
             };
 
             await this.prisma.partsPriceCache
@@ -179,16 +180,16 @@ export class RepairCostService {
                   action: RepairAction.replace,
                   minPricePkr: est.minPricePkr,
                   maxPricePkr: est.maxPricePkr,
-                  source: 'gemini_ai',
+                  source: aiSource,
                 },
                 update: {
                   minPricePkr: est.minPricePkr,
                   maxPricePkr: est.maxPricePkr,
-                  source: 'gemini_ai',
+                  source: aiSource,
                 },
               })
               .catch((err) => {
-                this.logger.warn(`Failed to write Gemini batch result to parts price cache: ${err.message}`);
+                this.logger.warn(`Failed to write AI batch result to parts price cache: ${err.message}`);
               });
           }
         }
