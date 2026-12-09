@@ -1,4 +1,4 @@
-import { Platform } from 'react-native';
+import { Platform, PermissionsAndroid } from 'react-native';
 import * as Location from 'expo-location';
 import { store } from '../store/store';
 import { setConnectionStatus, updateLatestReading } from '../store/slices/sensorSlice';
@@ -34,6 +34,7 @@ export class BleSensorFusionService implements SensorFusionService {
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 2;
   private reconnectTimer: any = null;
+  private scanTimeout: any = null;
 
 constructor() {
     if (BleManagerClass) {
@@ -54,6 +55,45 @@ constructor() {
     };
   }
 
+  private async requestBlePermissions(): Promise<boolean> {
+    if (Platform.OS !== 'android') return true;
+
+    try {
+      const apiLevel = typeof Platform.Version === 'number'
+        ? Platform.Version
+        : parseInt(String(Platform.Version), 10);
+
+      if (apiLevel >= 31) {
+        const result = await PermissionsAndroid.requestMultiple([
+          PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
+          PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
+          PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
+        ]);
+
+        const granted =
+          result[PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN] === PermissionsAndroid.RESULTS.GRANTED &&
+          result[PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT] === PermissionsAndroid.RESULTS.GRANTED;
+
+        if (!granted) {
+          console.warn('[BLE] Android 12+ Bluetooth permissions denied:', result);
+        }
+        return granted;
+      } else {
+        const result = await PermissionsAndroid.request(
+          PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
+        );
+        const granted = result === PermissionsAndroid.RESULTS.GRANTED;
+        if (!granted) {
+          console.warn('[BLE] Location permission denied for BLE scanning:', result);
+        }
+        return granted;
+      }
+    } catch (err) {
+      console.warn('[BLE] Error requesting Bluetooth permissions:', err);
+      return false;
+    }
+  }
+
   /**
    * Starts BLE scanning and connects automatically
    */
@@ -64,6 +104,7 @@ constructor() {
 
     store.dispatch(setConnectionStatus('connecting'));
     if (!this.manager) {
+      console.warn('[BLE] BleManager native module unavailable (requires dev/release APK, not Expo Go).');
       this.handleConnectionFailure();
       return;
     }
@@ -86,7 +127,23 @@ constructor() {
       }
     }).catch(err => {});
 
-    this.scanAndConnect();
+    this.requestBlePermissions().then(async (hasPerms) => {
+      if (!this.isScanningOrConnecting) return;
+      if (!hasPerms) {
+        this.isScanningOrConnecting = false;
+        store.dispatch(setConnectionStatus('unavailable'));
+        return;
+      }
+
+      try {
+        const bleState = await this.manager.state();
+        if (bleState !== 'PoweredOn') {
+          console.warn('[BLE] Bluetooth adapter is not PoweredOn. Current state:', bleState);
+        }
+      } catch (e) {}
+
+      this.scanAndConnect();
+    });
   }
 
   /**
@@ -124,24 +181,34 @@ constructor() {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.scanTimeout) {
+      clearTimeout(this.scanTimeout);
+      this.scanTimeout = null;
+    }
   }
 
   private scanAndConnect() {
-    
-    // Safety 3s timeout: if hardware isn't broadcasting, stop scan and trigger fallback
-    const scanTimeout = setTimeout(() => {
+    this.clearTimers();
+
+    // Safety 5s timeout: if hardware isn't broadcasting, stop scan and trigger fallback
+    this.scanTimeout = setTimeout(() => {
       if (this.manager) {
         try { this.manager.stopDeviceScan(); } catch (e) {}
       }
+      console.warn('[BLE] Scan timed out without finding', DEVICE_NAME);
       this.handleConnectionFailure();
-    }, 3000);
+    }, 5000);
 
     this.manager.startDeviceScan(
       [SERVICE_UUID], 
       { allowDuplicates: false }, 
       async (error: any, device: any) => {
-        clearTimeout(scanTimeout);
+        if (this.scanTimeout) {
+          clearTimeout(this.scanTimeout);
+          this.scanTimeout = null;
+        }
         if (error) {
+          console.warn('[BLE] Scan error:', error?.message || error);
           this.handleConnectionFailure();
           return;
         }
@@ -149,6 +216,7 @@ constructor() {
         if (device) {
           // Primary match is service UUID, secondary/tie-breaker is device name
           const isNameMatch = device.name === DEVICE_NAME;
+          console.log('[BLE] Found device:', device.name || device.id, 'nameMatch:', isNameMatch);
           
           this.manager.stopDeviceScan();
           this.connectToDevice(device);
@@ -176,13 +244,16 @@ constructor() {
       // Successfully connected: reset attempts and set Redux state
       this.reconnectAttempts = 0;
       store.dispatch(setConnectionStatus('connected'));
+      console.log('[BLE] Connected to', device.name || device.id);
 
       // Listen for unexpected device disconnects
       device.onDisconnected((err: any, disconnectedDevice: any) => {
+        console.warn('[BLE] Device disconnected:', err?.message || 'unknown');
         this.handleDisconnect();
       });
 
     } catch (err: any) {
+      console.warn('[BLE] Connection failed:', err?.message || err);
       this.handleConnectionFailure();
     }
   }

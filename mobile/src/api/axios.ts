@@ -6,7 +6,7 @@ import Constants from 'expo-constants';
 
 const CUSTOM_SERVER_URL_KEY = 'resqdrive_custom_server_url';
 const DEFAULT_PORT = '3000';
-export const DEFAULT_FALLBACK_IP = '192.168.100.13';
+export const DEFAULT_FALLBACK_IP = '10.120.140.240';
 
 let cachedDynamicUrl: string | null = null;
 let customServerOverride: string | null = null;
