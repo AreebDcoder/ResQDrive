@@ -12,8 +12,6 @@ import { useSelector } from 'react-redux';
 import { RootState } from '../store/store';
 import { sensorSourceManager } from '../services/sensorSourceManager';
 import { Ionicons } from '@expo/vector-icons';
-import { CrashSoundDetectionService } from '../services/crashSoundDetectionService';
-import { MultiModalFusionService } from '../services/multiModalFusionService';
 import { colors, darkColors, tints } from '../theme/tokens';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -22,8 +20,6 @@ export default function BleSensorDemoScreen() {
     (state: RootState) => state.sensor
   );
   const insets = useSafeAreaInsets();
-
-  const [rawPayload, setRawPayload] = useState<string>('No data received yet.');
 
   // Batch 7 Phase 4: Respect Reduce Motion accessibility setting
   const [reduceMotion, setReduceMotion] = useState(false);
@@ -49,23 +45,6 @@ export default function BleSensorDemoScreen() {
       Animated.timing(slideAnim, { toValue: 0, duration: 500, useNativeDriver: true }),
     ]).start();
   }, [fadeAnim, slideAnim, reduceMotion]);
-
-  useEffect(() => {
-    sensorSourceManager.onSensorEvent((reading) => {
-      const simRaw = {
-        accelX: (Math.random() * 0.05).toFixed(3),
-        accelY: (Math.random() * 0.05).toFixed(3),
-        accelZ: (0.98 + Math.random() * 0.04).toFixed(3),
-        gyroX: (Math.random() * 2).toFixed(2),
-        gyroY: (Math.random() * 2).toFixed(2),
-        gyroZ: (Math.random() * 2).toFixed(2),
-        speedKmh: (reading.gpsSpeedDropKmh > 0 ? 30.5 : 55.2).toFixed(2),
-        gpsFix: true,
-        timestamp: Date.now()
-      };
-      setRawPayload(JSON.stringify(simRaw, null, 2));
-    });
-  }, []);
 
   const handleForceReconnect = () => {
     sensorSourceManager.forceReconnect();
@@ -109,7 +88,7 @@ export default function BleSensorDemoScreen() {
 
             <View style={styles.row}>
               <Text style={styles.label} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Active Data Source:</Text>
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <View style={styles.sourceValueWrap}>
                 <Ionicons
                   name={activeSource === 'ble' ? 'hardware-chip-outline' : activeSource === 'phone' ? 'phone-portrait-outline' : 'flask-outline'}
                   size={16}
@@ -156,30 +135,6 @@ export default function BleSensorDemoScreen() {
               </Text>
             </View>
           </View>
-
-          {/* 🧪 DEV SIMULATION TRIGGER BUTTON */}
-          <TouchableOpacity
-            style={styles.simCrashBtn}
-            onPress={() => {
-              // Step 1: Fire a fake crash sound event (85% confidence)
-              CrashSoundDetectionService.simulateManualCrash('Crash', 0.85);
-              
-              // Step 2: Fire a fake severe motion event 1 second later (within 10s window)
-              setTimeout(() => {
-                MultiModalFusionService.recordMotionEvent('severe', 5.0, 300);
-              }, 1000);
-            }} accessibilityRole="button"
-          >
-            <Ionicons name="flash" size={18} color={darkColors.text} style={{ marginRight: 8 }} />
-            <Text style={styles.simCrashBtnText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>DEV: Trigger Confirmed Accident</Text>
-          </TouchableOpacity>
-
-          <View style={styles.card}>
-            <Text style={styles.cardHeader} allowFontScaling={true} maxFontSizeMultiplier={1.5}>Raw BLE JSON Broadcast Payload</Text>
-            <View style={styles.codeBlock}>
-              <Text style={styles.codeText} allowFontScaling={true} maxFontSizeMultiplier={1.5}>{rawPayload}</Text>
-            </View>
-          </View>
         </ScrollView>
       </Animated.View>
     </View>
@@ -203,9 +158,10 @@ const styles = StyleSheet.create({
     fontSize: 13, fontWeight: 'bold', color: colors.danger[500],
     textTransform: 'uppercase', letterSpacing: 1, marginBottom: 16,
   },
-  row: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 },
-  label: { fontSize: 14, color: darkColors.textSecondary },
-  valueText: { fontSize: 15, fontWeight: 'bold', color: darkColors.text },
+  row: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, gap: 12 },
+  label: { fontSize: 14, color: darkColors.textSecondary, flexShrink: 1 },
+  sourceValueWrap: { flexDirection: 'row', alignItems: 'center', flexShrink: 1, justifyContent: 'flex-end' },
+  valueText: { fontSize: 15, fontWeight: 'bold', color: darkColors.text, flexShrink: 1, textAlign: 'right' },
   statusBadge: { paddingVertical: 4, paddingHorizontal: 10, borderRadius: 8 },
   statusText: { color: darkColors.text, fontSize: 11, fontWeight: 'bold' },
   reconnectBtn: {
@@ -214,16 +170,4 @@ const styles = StyleSheet.create({
     shadowColor: colors.danger[500], shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.3, shadowRadius: 8, elevation: 3,
   },
   reconnectBtnText: { color: darkColors.text, fontSize: 14, fontWeight: 'bold' },
-  simCrashBtn: {
-    backgroundColor: colors.danger[600], flexDirection: 'row', justifyContent: 'center', alignItems: 'center',
-    paddingVertical: 16, borderRadius: 20, marginBottom: 20,
-    shadowColor: colors.danger[600], shadowOffset: { width: 0, height: 6 }, shadowOpacity: 0.4, shadowRadius: 12, elevation: 6,
-    borderWidth: 1, borderColor: tints.whiteBorderStrong,
-  },
-  simCrashBtnText: { color: darkColors.text, fontSize: 15, fontWeight: 'bold' },
-  codeBlock: {
-    backgroundColor: tints.overlayStrong, borderRadius: 14, padding: 14,
-    borderWidth: 1, borderColor: tints.whiteSubtle,
-  },
-  codeText: { color: colors.success[500], fontFamily: 'monospace', fontSize: 12, lineHeight: 18 },
 });

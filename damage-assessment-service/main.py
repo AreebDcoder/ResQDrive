@@ -64,53 +64,191 @@ NORMALIZE_DAMAGE_TYPE = {
 }
 
 
-def evaluate_class_severity(clean_name: str, conf: float, area_ratio: float, part_ratio: float = 0.0) -> tuple[str, int]:
+def compute_boxes_union_area(boxes: list[list[float]]) -> float:
+    """Computes exact 2D union area of axis-aligned [x1, y1, x2, y2] boxes without double-counting overlaps."""
+    valid = [b for b in boxes if b[2] > b[0] and b[3] > b[1]]
+    if not valid:
+        return 0.0
+    if len(valid) == 1:
+        b = valid[0]
+        return float((b[2] - b[0]) * (b[3] - b[1]))
+
+    xs = sorted({b[0] for b in valid} | {b[2] for b in valid})
+    ys = sorted({b[1] for b in valid} | {b[3] for b in valid})
+    total = 0.0
+    for i in range(len(xs) - 1):
+        x_mid = (xs[i] + xs[i + 1]) * 0.5
+        dx = xs[i + 1] - xs[i]
+        if dx <= 0:
+            continue
+        for j in range(len(ys) - 1):
+            y_mid = (ys[j] + ys[j + 1]) * 0.5
+            dy = ys[j + 1] - ys[j]
+            if dy <= 0:
+                continue
+            if any(b[0] <= x_mid <= b[2] and b[1] <= y_mid <= b[3] for b in valid):
+                total += dx * dy
+    return total
+
+
+def compute_geometry_factor(cls: str, box_w: float, box_h: float, part_tag: str = "") -> float:
     """
-    Evaluates dynamic severity level (1=minor, 2=moderate, 3=severe) for ALL 6 damage classes 
-    based on Bounding Box Area Ratio (relative to full image AND relative to the vehicle part) and Confidence.
+    Adjusts bounding-box area for elongated linear damages.
+    - Scratches get stronger reduction (min 0.35 for aspect > 2.5) since thin lines inflate axis-aligned boxes.
+    - Non-windshield cracks get a gentler reduction (min 0.70 for aspect > 4.0).
+    - Windshield cracks keep 1.0 so long glass cracks are never downgraded by aspect ratio.
+    """
+    if box_w <= 0 or box_h <= 0:
+        return 1.0
+    aspect = max(box_w, box_h) / max(1.0, min(box_w, box_h))
+    if cls == "scratch":
+        if aspect <= 2.5:
+            return 1.0
+        return max(0.35, min(1.0, 2.5 / aspect))
+    if cls == "crack":
+        if part_tag == "windshield" or aspect <= 4.0:
+            return 1.0
+        return max(0.70, min(1.0, 4.0 / aspect))
+    return 1.0
+
+
+def clip_box_to_part(box: list[float], part_box: list[float]) -> list[float] | None:
+    """Clips a [x1, y1, x2, y2] damage box to the vehicle-part bounding box."""
+    x1 = max(box[0], part_box[0])
+    y1 = max(box[1], part_box[1])
+    x2 = min(box[2], part_box[2])
+    y2 = min(box[3], part_box[3])
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return [x1, y1, x2, y2]
+
+
+def select_part_primary_damage(
+    entries: list[dict],
+    part_box: list[float],
+    img_area: float,
+    part_tag: str = "",
+) -> tuple[str, float, str, list[float]]:
+    """
+    Aggregates same-class boxes via 2D union area clipped to part_box (no overlap double-counting)
+    and selects the primary damage class on the part by (severity_rank, confidence) descending.
+    """
+    p_area = max(1.0, (part_box[2] - part_box[0]) * (part_box[3] - part_box[1]))
+    by_class: dict[str, list[dict]] = {}
+    for entry in entries:
+        by_class.setdefault(entry["class"], []).append(entry)
+
+    best_candidate = None
+    best_rank = (-1, -1.0)
+
+    for cls_name, cls_entries in by_class.items():
+        clipped = [c for c in (clip_box_to_part(e["box"], part_box) for e in cls_entries) if c is not None]
+        if not clipped:
+            clipped = [e["box"] for e in cls_entries]
+        union_area = compute_boxes_union_area(clipped)
+        agg_part_ratio = min(1.0, union_area / p_area)
+        agg_area_ratio = union_area / max(1.0, img_area)
+
+        top_entry = max(cls_entries, key=lambda e: e["conf"])
+        rep_box = top_entry["box"]
+        rep_w = max(0.0, rep_box[2] - rep_box[0])
+        rep_h = max(0.0, rep_box[3] - rep_box[1])
+
+        sev, sev_lvl = evaluate_class_severity(
+            cls_name,
+            top_entry["conf"],
+            agg_area_ratio,
+            agg_part_ratio,
+            rep_w,
+            rep_h,
+            part_tag=part_tag,
+        )
+        rank = (sev_lvl, top_entry["conf"])
+        if rank > best_rank:
+            best_rank = rank
+            best_candidate = (cls_name, top_entry["conf"], sev, rep_box)
+
+    return best_candidate
+
+
+def evaluate_class_severity(
+    clean_name: str,
+    conf: float,
+    area_ratio: float,
+    part_ratio: float = 0.0,
+    box_w: float = 0.0,
+    box_h: float = 0.0,
+    part_tag: str = "",
+) -> tuple[str, int]:
+    """
+    Evaluates damage severity (1=minor, 2=moderate, 3=severe) using physical damage extent
+    relative to the vehicle part (with geometry adjustment for elongated scratches/cracks)
+    and class-specific safety rules. Confidence is never used to escalate small cosmetic damage.
     """
     cls = clean_name.lower().replace(" ", "_")
-    effective_ratio = max(area_ratio, part_ratio * 0.6)
+    base_extent = part_ratio if part_ratio > 0.0 else area_ratio
+    effective_extent = base_extent * compute_geometry_factor(cls, box_w, box_h, part_tag=part_tag)
 
-    # 1. Scratches & Dents
-    if cls in ["scratch", "dent"]:
-        if effective_ratio >= 0.25 or conf >= 0.70:
-            return "severe", 3
-        elif effective_ratio >= 0.08 or conf >= 0.35:
-            return "moderate", 2
+    # 1. Cosmetic surface scratches
+    if cls == "scratch":
+        if effective_extent >= 0.45:
+            sev, lvl = "severe", 3
+        elif effective_extent >= 0.15:
+            sev, lvl = "moderate", 2
         else:
-            return "minor", 1
+            sev, lvl = "minor", 1
 
-    # 2. Broken Lamps & Flat Tires (Base: moderate)
-    elif cls in ["lamp_broken", "broken_lamp", "tire_flat", "flat_tire"]:
-        if effective_ratio >= 0.15 or conf >= 0.50:
-            return "severe", 3
-        elif effective_ratio < 0.03 and conf < 0.30:
-            return "minor", 1
+    # 2. Body panel dents
+    elif cls == "dent":
+        if effective_extent >= 0.35:
+            sev, lvl = "severe", 3
+        elif effective_extent >= 0.12:
+            sev, lvl = "moderate", 2
         else:
-            return "moderate", 2
+            sev, lvl = "minor", 1
 
-    # 3. Cracks (Base: severe)
-    elif cls in ["crack"]:
-        if effective_ratio >= 0.10 or conf >= 0.45:
-            return "severe", 3
+    # 3. Structural / trim cracks
+    elif cls == "crack":
+        if effective_extent >= 0.25:
+            sev, lvl = "severe", 3
+        elif effective_extent >= 0.08:
+            sev, lvl = "moderate", 2
         else:
-            return "moderate", 2
+            sev, lvl = "minor", 1
 
-    # 4. Glass Shatter (Base: severe)
-    elif cls in ["glass_shatter", "shattered_glass"]:
-        if effective_ratio >= 0.10 or conf >= 0.45:
-            return "severe", 3
+    # 4. Safety-critical: shattered glass (impairs visibility / structural integrity)
+    elif cls in ("glass_shatter", "shattered_glass"):
+        if effective_extent >= 0.20:
+            sev, lvl = "severe", 3
+        elif effective_extent < 0.04 and conf < 0.35:
+            sev, lvl = "minor", 1
         else:
-            return "moderate", 2
+            sev, lvl = "moderate", 2
 
-    # Fallback for unexpected classes
-    if effective_ratio >= 0.20 or conf >= 0.65:
-        return "severe", 3
-    elif effective_ratio >= 0.08 or conf >= 0.35:
-        return "moderate", 2
+    # 5. Safety-critical: broken lamps & flat tires (road safety / drivability)
+    elif cls in ("lamp_broken", "broken_lamp", "tire_flat", "flat_tire"):
+        severe_thresh = 0.25 if cls in ("tire_flat", "flat_tire") else 0.30
+        if effective_extent >= severe_thresh:
+            sev, lvl = "severe", 3
+        elif effective_extent < 0.05 and conf < 0.35:
+            sev, lvl = "minor", 1
+        else:
+            sev, lvl = "moderate", 2
+
+    # 6. Fallback for unexpected classes
     else:
-        return "minor", 1
+        if effective_extent >= 0.35:
+            sev, lvl = "severe", 3
+        elif effective_extent >= 0.12:
+            sev, lvl = "moderate", 2
+        else:
+            sev, lvl = "minor", 1
+
+    # Low-confidence guard: noisy low-confidence detections should not trigger severe
+    if lvl == 3 and conf < 0.25:
+        return "moderate", 2
+
+    return sev, lvl
 
 # ImageNet vehicle and part verification classes
 CAR_RELATED_IMAGENET_CLASSES = {
@@ -402,6 +540,7 @@ async def predict(file: UploadFile = File(...)):
             detections = []
             all_scores = {cls: 0.0 for cls in ["dent", "scratch", "crack", "glass shatter", "lamp broken", "tire flat"]}
             damaged_parts_by_tag = {}
+            part_damage_boxes = {}
 
             if len(boxes) > 0:
                 for box in boxes:
@@ -415,8 +554,8 @@ async def predict(file: UploadFile = File(...)):
                     all_scores[clean_name] = max(all_scores.get(clean_name, 0.0), round(conf, 4))
 
                     # Calculate Bounding Box Area Ratio (Damage Area vs Full Image Area)
-                    box_w = max(0, xyxy[2] - xyxy[0])
-                    box_h = max(0, xyxy[3] - xyxy[1])
+                    box_w = max(0.0, xyxy[2] - xyxy[0])
+                    box_h = max(0.0, xyxy[3] - xyxy[1])
                     box_area = box_w * box_h
                     area_ratio = round(box_area / img_area, 4)
 
@@ -440,13 +579,16 @@ async def predict(file: UploadFile = File(...)):
                     matched_label = best_part["label"] if (best_part and best_overlap >= 0.10) else "Other"
 
                     part_ratio = 0.0
+                    p_area = 0.0
                     if best_part:
                         px1, py1, px2, py2 = best_part["box"]
                         p_area = max(1.0, (px2 - px1) * (py2 - py1))
                         part_ratio = min(1.0, box_area / p_area)
 
-                    # Dynamic Area Ratio & Confidence Percentage Evaluation
-                    det_sev, sev_level = evaluate_class_severity(clean_name, conf, area_ratio, part_ratio)
+                    # Dynamic Area Ratio & Geometry Evaluation
+                    det_sev, sev_level = evaluate_class_severity(
+                        clean_name, conf, area_ratio, part_ratio, box_w, box_h, part_tag=matched_tag
+                    )
 
                     if matched_tag != "other":
                         detections.append({
@@ -459,15 +601,27 @@ async def predict(file: UploadFile = File(...)):
                             "part_label": matched_label,
                         })
 
-                        if matched_tag not in damaged_parts_by_tag or conf > damaged_parts_by_tag[matched_tag]["confidence"]:
-                            damaged_parts_by_tag[matched_tag] = {
-                                "part_tag": matched_tag,
-                                "part_label": matched_label,
-                                "damage_type": clean_name,
-                                "confidence": round(conf, 4),
-                                "severity": det_sev,
-                                "box": [round(c, 2) for c in xyxy],
-                            }
+                        part_damage_boxes.setdefault(matched_tag, []).append({
+                            "class": clean_name,
+                            "conf": conf,
+                            "box": xyxy,
+                            "part_box": best_part["box"],
+                            "part_label": matched_label,
+                        })
+
+                # Select primary damage per part by (severity_rank, confidence) with overlap-safe union area
+                for tag, entries in part_damage_boxes.items():
+                    win_cls, win_conf, win_sev, win_box = select_part_primary_damage(
+                        entries, entries[0]["part_box"], img_area, part_tag=tag
+                    )
+                    damaged_parts_by_tag[tag] = {
+                        "part_tag": tag,
+                        "part_label": entries[0]["part_label"],
+                        "damage_type": win_cls,
+                        "confidence": round(win_conf, 4),
+                        "severity": win_sev,
+                        "box": [round(c, 2) for c in win_box],
+                    }
 
             # Pass 2: Fast targeted part-level inspection for candidate panels
             # (Recovers damages on panels that were downsampled during full-canvas inference)
@@ -498,11 +652,24 @@ async def predict(file: UploadFile = File(...)):
                     try:
                         crop_res = yolo_model.predict(crop, conf=0.18, verbose=False)
                         if len(crop_res[0].boxes) > 0:
-                            best_cb = max(crop_res[0].boxes, key=lambda b: float(b.conf[0].item()))
-                            raw_name = yolo_model.names[int(best_cb.cls[0].item())].replace(" ", "_")
-                            c_cls = NORMALIZE_DAMAGE_TYPE.get(raw_name, raw_name)
-                            c_conf = float(best_cb.conf[0].item())
-                            c_sev = "severe" if c_conf >= 0.65 else ("moderate" if c_conf >= 0.35 else "minor")
+                            offset_x, offset_y = crop_box[0], crop_box[1]
+                            crop_entries = []
+                            for cb in crop_res[0].boxes:
+                                raw_name = yolo_model.names[int(cb.cls[0].item())].replace(" ", "_")
+                                cb_cls = NORMALIZE_DAMAGE_TYPE.get(raw_name, raw_name)
+                                cb_conf = float(cb.conf[0].item())
+                                cx1, cy1, cx2, cy2 = cb.xyxy[0].tolist()
+                                orig_box = [cx1 + offset_x, cy1 + offset_y, cx2 + offset_x, cy2 + offset_y]
+                                crop_entries.append({
+                                    "class": cb_cls,
+                                    "conf": cb_conf,
+                                    "box": orig_box,
+                                })
+                                all_scores[cb_cls] = max(all_scores.get(cb_cls, 0.0), round(cb_conf, 4))
+
+                            c_cls, c_conf, c_sev, _ = select_part_primary_damage(
+                                crop_entries, part["box"], img_area, part_tag=tag
+                            )
 
                             damaged_parts_by_tag[tag] = {
                                 "part_tag": tag,
@@ -512,7 +679,6 @@ async def predict(file: UploadFile = File(...)):
                                 "severity": c_sev,
                                 "box": [round(c, 2) for c in part["box"]],
                             }
-                            all_scores[c_cls] = max(all_scores.get(c_cls, 0.0), round(c_conf, 4))
                     except Exception:
                         pass
 
